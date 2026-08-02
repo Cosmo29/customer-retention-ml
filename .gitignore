@@ -1,0 +1,42 @@
+# Trained models
+artifacts/
+*.joblib
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+
+# Jupyter
+.ipynb_checkpoints
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Data (optional - commit if small)
+# data/*.csv
+
+# Interview prep materials (keep private, not for public repo)
+docs/CHEAT_SHEET.md
+docs/IMPROVEMENTS.md
+PROJECT_COMPLETE.md
+
+# Verification files (internal)
+README_VERIFICATION.md
+PROJECT_STATUS.md
+test_projects.py
