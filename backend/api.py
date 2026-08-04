@@ -163,7 +163,13 @@ def predict_churn(customer: CustomerData) -> PredictionResponse:
         high_risk_count += 1
 
     retention_offers = model_bundle.get('retention_offers')
-    strategy = get_retention_strategy(customer.MonthlyCharges, float(churn_prob), customer.tenure, retention_offers=retention_offers)
+    strategy = get_retention_strategy(
+        customer.MonthlyCharges, 
+        float(churn_prob), 
+        customer.tenure, 
+        retention_offers=retention_offers,
+        threshold=model_bundle['threshold']
+    )
     # recalculate ltv here too for the response (strategy already has it but being explicit)
     cust_ltv = customer.MonthlyCharges * USD_TO_INR * CUSTOMER_LTV_MONTHS
 

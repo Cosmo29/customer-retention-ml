@@ -71,14 +71,13 @@ def calculate_customer_roi(monthly_charges, tenure, retention_cost, success_rate
     }
 
 
-def get_retention_strategy(monthly_charges, churn_prob, tenure, retention_offers=None):
+def get_retention_strategy(monthly_charges, churn_prob, tenure, retention_offers=None, threshold=0.20):
     """Get segment-specific retention strategy."""
     if retention_offers is None:
         retention_offers = {'Low-Value': 300, 'Medium-Value': 500, 'High-Value': 1500}
 
     if monthly_charges > SEGMENT_BINS[2]:
         segment = SEGMENT_LABELS[2]
-        retention_cost = retention_offers[segment]
         strategy = [
             'Offer 20% discount on annual contract',
             'Assign dedicated account manager',
@@ -86,7 +85,6 @@ def get_retention_strategy(monthly_charges, churn_prob, tenure, retention_offers
         ]
     elif monthly_charges > SEGMENT_BINS[1]:
         segment = SEGMENT_LABELS[1]
-        retention_cost = retention_offers[segment]
         strategy = [
             'Offer 15% discount on annual contract',
             'Free device upgrade',
@@ -94,23 +92,23 @@ def get_retention_strategy(monthly_charges, churn_prob, tenure, retention_offers
         ]
     else:
         segment = SEGMENT_LABELS[0]
-        retention_cost = retention_offers[segment]
         strategy = [
             'Offer 10% discount',
             'Free tech support session',
             'Loyalty points bonus'
         ]
 
-    if churn_prob > 0.7:
+    if churn_prob >= 0.7:
         risk_level = 'HIGH'
         urgency = 'Immediate action required (48 hours)'
-    elif churn_prob > 0.4:
+    elif churn_prob >= threshold:
         risk_level = 'MEDIUM'
         urgency = 'Contact within 1 week'
     else:
         risk_level = 'LOW'
         urgency = 'Monitor for changes'
 
+    retention_cost = retention_offers[segment]
     roi_calc = calculate_customer_roi(monthly_charges, tenure, retention_cost)
 
     return {
