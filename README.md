@@ -275,10 +275,10 @@ ROI = (LTV × Success Rate) / Retention Cost
 
 Example:
 - LTV: Rs 64,503 (actual average)
-- Retention offer: Rs 813 (weighted average)
+- Retention offer: Rs 1,103 (weighted average)
 - Success rate: 40%
 - Expected value: Rs 64,503 × 0.4 = Rs 25,801
-- ROI: Rs 25,801 / Rs 813 = 31.7x ✅
+- ROI: Rs 25,801 / Rs 1,103 = 23.4x ✅
 
 Decision: Retain if ROI > 3x
 ```
@@ -292,13 +292,13 @@ Decision: Retain if ROI > 3x
 ```
 Costs:
 - False Negative (missed churner): Rs 64,503 (customer leaves, lose LTV)
-- False Positive (wasted offer): Rs 813 (offer sent)
+- False Positive (wasted offer): Rs 1,103 (offer sent)
 
 Default threshold (0.5): Higher cost (misses more churners)
 Optimized threshold (0.20): Minimum business cost (Rs 461,000 on test set)
 ```
 
-**Why 0.20?** A missed churner costs roughly 79x more than an average wasted offer (Rs 64,503 vs Rs 813). Lowering the threshold to 0.20 catches nearly all churners. The tradeoff is more false positives (wasted offers), but each wasted offer is very cheap compared to losing a customer. The threshold optimizer found 0.20 minimizes total business cost across all possible thresholds.
+**Why 0.20?** A missed churner costs roughly 58x more than an average wasted offer (Rs 64,503 vs Rs 1,103). Lowering the threshold to 0.20 catches nearly all churners. The tradeoff is more false positives (wasted offers), but each wasted offer is very cheap compared to losing a customer. The threshold optimizer found 0.20 minimizes total business cost across all possible thresholds.
 
 ---
 
@@ -316,8 +316,8 @@ Customers retained (at 40% offer acceptance): 140
 ```
 
 - **Without Model (Do Nothing):** Lost 374 customers, resulting in a **Rs 2.41 Crore revenue loss**.
-- **With Model (XGBoost @ 0.20 threshold):** Offers sent to 851 customers, saving 140 of them. Resulted in a **net savings of Rs 83.4 Lakhs (Rs 8,338,557)**.
-- **ROI:** **12.1x** (Net savings / Rs 6.91 Lakhs offer costs).
+- **With Model (XGBoost @ 0.20 threshold):** Offers sent to 851 customers, saving 140 of them. Resulted in a **net savings of Rs 80.9 Lakhs (Rs 8,091,767)**.
+- **ROI:** **8.6x** (Net savings / Rs 938,653 offer costs).
 
 ---
 
@@ -328,7 +328,7 @@ The following is a **projection** showing how the model performs when scaled up 
 ```
 Assume: 50,000 customer base, 27% churn rate = 13,500 churners/year
 Average LTV: Rs 64,503/year (actual average LTV)
-Weighted retention offer cost: Rs 813/customer
+Weighted retention offer cost: Rs 1,103/customer
 Offer acceptance: 40%
 
 Without model:
@@ -337,15 +337,15 @@ Without model:
 With model (93.6% recall):
   Predicted churners: ~30,200
   True churners caught: ~12,636
-  Retention offers sent: 30,200 × Rs 813 = Rs 2.46 Crore
+  Retention offers sent: 30,200 × Rs 1,103 = Rs 3.33 Crore
   Customers saved: 12,636 × 40% = 5,054
   Revenue saved: 5,054 × Rs 64,503 = Rs 32.60 Crore
 
-Net benefit (savings): Rs 30.14 Crore/year
-ROI: ~12.2x
+Net benefit (savings): Rs 29.27 Crore/year
+ROI: ~8.8x
 ```
 
-*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,338,557 savings at 12.1x ROI.*
+*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,091,767 savings at 8.6x ROI.*
 
 ---
 
