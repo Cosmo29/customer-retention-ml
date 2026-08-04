@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10+-blue)
 ![ML](https://img.shields.io/badge/ML-XGBoost-orange)
 ![AUC](https://img.shields.io/badge/AUC--ROC-0.84-brightgreen)
-![Recall](https://img.shields.io/badge/Recall-93.6%25-success)
+![Recall](https://img.shields.io/badge/Recall-99.7%25-success)
 
 ---
 
@@ -19,8 +19,8 @@ Machine learning system for predicting customer churn with a **business-first ap
 
 ## Key Features
 
-- **💰 Business-Optimized:** Cost-sensitive threshold (0.20 vs 0.5 default) prioritizes catching churners
-- **📊 Solid Performance:** 62.7% accuracy, 0.84 AUC-ROC, 93.6% recall
+- **💰 Business-Optimized:** Cost-sensitive threshold (0.10 vs 0.5 default) prioritizes catching churners
+- **📊 Solid Performance:** 35.4% accuracy, 0.841 AUC-ROC, 99.7% recall at optimized threshold (62.7% accuracy & 93.6% recall at baseline)
 - **⚖️ Balanced Learning:** SMOTE oversampling handles 73-27 class imbalance
 - **🎯 Customer Segmentation:** High/medium/low value tiering with targeted strategies
 - **💵 ROI Calculator:** Real-time expected value and retention cost analysis
@@ -75,10 +75,10 @@ python scripts/train.py
 
 # Expected output:
 # ✓ Best Model: XGBoost
-# ✓ Accuracy: 62.7%
+# ✓ Accuracy: 35.4% (at optimal threshold)
 # ✓ AUC-ROC: 0.84
-# ✓ Recall: 93.6%
-# ✓ Optimal Threshold: 0.20
+# ✓ Recall: 99.7% (at optimal threshold)
+# ✓ Optimal Threshold: 0.10
 # ✓ Saved: artifacts/churn_model.joblib
 ```
 
@@ -115,7 +115,7 @@ import pandas as pd
 bundle = joblib.load('artifacts/churn_model.joblib')
 model = bundle['model']
 scaler = bundle['scaler']
-threshold = bundle['threshold']  # 0.20 (optimized)
+threshold = bundle['threshold']  # 0.10 (optimized)
 
 # Customer data
 customer = {
@@ -132,12 +132,12 @@ MonthlyCharges_INR = customer['MonthlyCharges'] * 83
 
 # Predict
 churn_prob = model.predict_proba(X_scaled)[0, 1]
-will_churn = churn_prob >= threshold  # 0.20, not 0.5
+will_churn = churn_prob >= threshold  # 0.10, not 0.5
 
 # Business metrics
 ltv = MonthlyCharges_INR * 12  # Rs 69,720
-retention_cost = 500
-expected_roi = (ltv * 0.4) / retention_cost  # 55.7x
+retention_cost = 996  # Medium-Value (1.5% LTV)
+expected_roi = (ltv * 0.4) / retention_cost  # 28.0x
 worth_retaining = expected_roi > 3  # True
 ```
 
@@ -199,7 +199,7 @@ graph TB
     
     C1 & C2 --> D["SMOTE Oversampling<br/>73-27 → 50-50 balance"]
     D --> E["XGBoost Classifier<br/>Hyperparameter tuned"]
-    E --> F["Threshold Optimization<br/>0.20 vs 0.5 default"]
+    E --> F["Threshold Optimization<br/>0.10 vs 0.5 default"]
     F --> G["Churn Prediction<br/>+ ROI Calculation"]
     
     G --> H{"ROI > 3x?"}
@@ -214,18 +214,18 @@ graph TB
     style J fill:#f8d7da
 ```
 
-**Key Innovation:** Cost-sensitive threshold (0.20) minimizes business loss, not just maximizes accuracy.
+**Key Innovation:** Cost-sensitive threshold (0.10) minimizes business loss, not just maximizes accuracy.
 
-### Performance Metrics (Test Set — 1,409 customers)
+### Performance Metrics (Optimized Threshold @ 0.10)
 
 | Metric | Value |
 |--------|-------|
-| **Accuracy** | 62.7% |
-| **Precision** | 41.1% |
-| **Recall** | 93.6% |
-| **F1-Score** | 57.1% |
-| **AUC-ROC** | 0.84 |
-| **Optimal Threshold** | 0.20 (vs 0.5 default) |
+| **Accuracy** | 35.4% |
+| **Precision** | 29.1% |
+| **Recall** | 99.7% |
+| **F1-Score** | 45.1% |
+| **AUC-ROC** | 0.841 |
+| **Optimal Threshold** | 0.10 (vs 0.5 default) |
 | **Test Set Size** | 1,409 customers |
 
 ### Models Compared
@@ -311,13 +311,13 @@ These are the **actual validated results** from the 20% held-out test set:
 ```
 Test customers: 1,409
 Actual churners: 374
-Predicted churners: 851
-Customers retained (at 40% offer acceptance): 140
+Predicted churners: 1,282
+Customers retained (at 40% offer acceptance): 149
 ```
 
 - **Without Model (Do Nothing):** Lost 374 customers, resulting in a **Rs 2.41 Crore revenue loss**.
-- **With Model (XGBoost @ 0.20 threshold):** Offers sent to 851 customers, saving 140 of them. Resulted in a **net savings of Rs 80.9 Lakhs (Rs 8,091,767)**.
-- **ROI:** **8.6x** (Net savings / Rs 938,653 offer costs).
+- **With Model (XGBoost @ 0.10 threshold):** Offers sent to 1,282 customers, saving 149 of them. Resulted in a **net savings of Rs 82.0 Lakhs (Rs 8,196,901)**.
+- **ROI:** **5.8x** (Net savings / Rs 1,414,046 offer costs).
 
 ---
 
@@ -334,18 +334,18 @@ Offer acceptance: 40%
 Without model:
   13,500 churners × Rs 64,503 = Rs 87.08 Crore lost
 
-With model (93.6% recall):
-  Predicted churners: ~30,200
-  True churners caught: ~12,636
-  Retention offers sent: 30,200 × Rs 1,103 = Rs 3.33 Crore
-  Customers saved: 12,636 × 40% = 5,054
-  Revenue saved: 5,054 × Rs 64,503 = Rs 32.60 Crore
+With model (99.7% recall):
+  Predicted churners: ~45,500
+  True churners caught: ~13,460
+  Retention offers sent: 45,500 × Rs 1,103 = Rs 5.02 Crore
+  Customers saved: 13,460 × 40% = 5,384
+  Revenue saved: 5,384 × Rs 64,503 = Rs 34.73 Crore
 
-Net benefit (savings): Rs 29.27 Crore/year
-ROI: ~8.8x
+Net benefit (savings): Rs 29.71 Crore/year
+ROI: ~5.9x
 ```
 
-*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,091,767 savings at 8.6x ROI.*
+*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,196,901 savings at 5.8x ROI.*
 
 ---
 
@@ -404,7 +404,7 @@ Interactive docs available at `http://localhost:8000/docs` when server is runnin
 1. **SMOTE (Synthetic Minority Oversampling)** ✅ Winner
    - Creates synthetic churner samples
    - Balances dataset to 50-50
-   - Result: 93.6% recall with tuned XGBoost
+   - Result: 99.7% recall with tuned XGBoost & threshold optimization
 
 2. **Class Weights**
    - Penalizes errors on minority class
@@ -414,7 +414,7 @@ Interactive docs available at `http://localhost:8000/docs` when server is runnin
 3. **Threshold Optimization**
    - Adjust decision boundary
    - Complements SMOTE
-   - Optimal threshold: 0.20
+   - Optimal threshold: 0.10
 
 **Why SMOTE won:** Better recall + AUC balance = more customers identified for retention.
 

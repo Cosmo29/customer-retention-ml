@@ -3,9 +3,9 @@ CUSTOMER_LTV_MONTHS = 12
 USD_TO_INR = 83
 
 # Retention offer percentages of segment avg LTV
-RETENTION_PCT_LOW = 0.10      # Low-value: 10% of avg LTV
-RETENTION_PCT_MID = 0.15      # Mid-value: 15% of avg LTV
-RETENTION_PCT_HIGH = 0.20     # High-value: 20% of avg LTV
+RETENTION_PCT_LOW = 0.01      # Low-value: 1% of avg LTV
+RETENTION_PCT_MID = 0.015      # Mid-value: 1.5% of avg LTV
+RETENTION_PCT_HIGH = 0.02     # High-value: 2% of avg LTV
 
 # Historical acceptance rate from pilot program
 OFFER_SUCCESS_RATE = 0.40
