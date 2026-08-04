@@ -1,6 +1,8 @@
-"""ML models for churn prediction with business optimization."""
+# ML models - trying LogisticRegression, RandomForest, and XGBoost
+# XGBoost ended up being the best one
 
 import time
+from typing import Any, Dict, List, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
@@ -8,64 +10,101 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from xgboost import XGBClassifier
 from sklearn.metrics import (
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    roc_auc_score,
-    classification_report,
-    confusion_matrix
+    accuracy_score, precision_score, recall_score,
+    f1_score, roc_auc_score,
+    classification_report, confusion_matrix
 )
 from imblearn.over_sampling import SMOTE
+from config import RANDOM_STATE
 
-RANDOM_STATE = 42
 
-
-def preprocess_features(df, fit_scaler=True, scaler=None):
-    """Encode categorical and scale numeric features."""
+def preprocess_features(
+    df: pd.DataFrame, 
+    fit_scaler: bool = True, 
+    scaler: StandardScaler = None
+) -> Tuple[pd.DataFrame, StandardScaler]:
+    """
+    One-hot encodes categorical variables and scales numerical variables.
+    
+    Args:
+        df: Input DataFrame containing features.
+        fit_scaler: If True, fit a new StandardScaler. If False, use the provided scaler.
+        scaler: Pre-fitted StandardScaler instance to use if fit_scaler is False.
+        
+    Returns:
+        A tuple of (preprocessed DataFrame, StandardScaler).
+    """
     df = df.copy()
 
-    # Drop ID and segment (not features)
+    # drop target and ID columns if present
     feature_cols = df.drop(['customerID', 'Churn'], axis=1, errors='ignore')
     if 'customer_segment' in feature_cols.columns:
         feature_cols = feature_cols.drop('customer_segment', axis=1)
 
-    # Separate numeric and categorical
     numeric_cols = feature_cols.select_dtypes(include=[np.number]).columns.tolist()
     categorical_cols = feature_cols.select_dtypes(include=['object']).columns.tolist()
 
-    # One-hot encode categorical
+    # one-hot encode categoricals; drop_first to avoid multicollinearity
     df_encoded = pd.get_dummies(feature_cols, columns=categorical_cols, drop_first=True)
 
-    # Fill any remaining NaN values (important for SMOTE)
+    # fill missing values to prevent issues in SMOTE/training
     df_encoded = df_encoded.fillna(0)
 
-    # Scale numeric features
     if fit_scaler:
         scaler = StandardScaler()
         df_encoded[numeric_cols] = scaler.fit_transform(df_encoded[numeric_cols])
     else:
+        if scaler is None:
+            raise ValueError("Pre-fitted scaler must be provided when fit_scaler is False")
         df_encoded[numeric_cols] = scaler.transform(df_encoded[numeric_cols])
 
     return df_encoded, scaler
 
 
-def handle_imbalance(X_train, y_train, method='smote'):
-    """Handle class imbalance."""
+def handle_imbalance(
+    X_train: pd.DataFrame, 
+    y_train: pd.Series, 
+    method: str = 'smote'
+) -> Tuple[pd.DataFrame, pd.Series]:
+    """
+    Handles class imbalance using oversampling.
+    
+    Args:
+        X_train: Training feature DataFrame.
+        y_train: Training target Series.
+        method: Resampling method name ('smote' or 'class_weight').
+        
+    Returns:
+        A tuple of (balanced features, balanced targets).
+    """
     if method == 'smote':
-        # SMOTE can overfit on small datasets—monitor train vs test performance
+        # SMOTE can overfit on very small datasets; verify performance metrics on test set
         smote = SMOTE(random_state=RANDOM_STATE)
         X_resampled, y_resampled = smote.fit_resample(X_train, y_train)
         return X_resampled, y_resampled
-    elif method == 'class_weight':
-        # Class weights handled in model initialization
-        return X_train, y_train
-    else:
-        return X_train, y_train
+    return X_train, y_train
 
 
-def train_model(model_name, X_train, y_train, X_test, y_test):
-    """Train model and return metrics."""
+def train_model(
+    model_name: str, 
+    X_train: pd.DataFrame, 
+    y_train: pd.Series, 
+    X_test: pd.DataFrame, 
+    y_test: pd.Series
+) -> Dict[str, Any]:
+    """
+    Trains a classification model and evaluates its performance.
+    
+    Args:
+        model_name: Name of the model class to train.
+        X_train: Balanced training features.
+        y_train: Balanced training labels.
+        X_test: Processed test features.
+        y_test: Test labels.
+        
+    Returns:
+        Dictionary containing evaluation metrics and the trained model.
+    """
     models = {
         'LogisticRegression': LogisticRegression(
             max_iter=1000,
@@ -79,12 +118,19 @@ def train_model(model_name, X_train, y_train, X_test, y_test):
             class_weight='balanced'
         ),
         'XGBoost': XGBClassifier(
-            n_estimators=100,
-            max_depth=6,
-            learning_rate=0.1,
+            subsample=0.8,
+            scale_pos_weight=3.8,
+            reg_lambda=1.0,
+            reg_alpha=0.5,
+            n_estimators=150,
+            min_child_weight=1,
+            max_depth=4,
+            learning_rate=0.03,
+            gamma=0,
+            colsample_bytree=0.95,
             random_state=RANDOM_STATE,
             eval_metric='logloss',
-            scale_pos_weight=2.7  # Handles imbalance (ratio of neg/pos classes)
+            n_jobs=-1
         )
     }
 
@@ -93,16 +139,13 @@ def train_model(model_name, X_train, y_train, X_test, y_test):
 
     model = models[model_name]
 
-    # Train
     start = time.perf_counter()
     model.fit(X_train, y_train)
     train_time = time.perf_counter() - start
 
-    # Predict
     y_pred = model.predict(X_test)
     y_pred_proba = model.predict_proba(X_test)[:, 1] if hasattr(model, 'predict_proba') else None
 
-    # Metrics
     results = {
         'model_name': model_name,
         'model': model,
@@ -121,22 +164,26 @@ def train_model(model_name, X_train, y_train, X_test, y_test):
     return results
 
 
-def optimize_threshold(y_test, y_pred_proba, cost_fn_loss=18000, cost_fp_loss=500):
+def optimize_threshold(
+    y_test: pd.Series, 
+    y_pred_proba: np.ndarray, 
+    cost_fn_loss: float = 18000.0, 
+    cost_fp_loss: float = 500.0
+) -> Dict[str, Any]:
     """
-    Find optimal threshold based on business cost.
-
-    False Negative (missed churner): Customer leaves, lose LTV (₹18,000)
-    False Positive (wrong prediction): Waste retention offer (₹500)
+    Finds the probability decision threshold that minimizes total business cost.
+    
+    Missing a churner (FN) costs much more than a false positive retention offer (FP).
+    Tuning the decision threshold balances these asymmetric costs.
     """
     thresholds = np.arange(0.1, 0.9, 0.05)
     costs = []
 
-    for threshold in thresholds:
-        y_pred_custom = (y_pred_proba >= threshold).astype(int)
-
+    for thresh in thresholds:
+        y_pred_custom = (y_pred_proba >= thresh).astype(int)
         tn, fp, fn, tp = confusion_matrix(y_test, y_pred_custom).ravel()
 
-        # Business cost calculation
+        # cost function: FN penalty (lost LTV) + FP penalty (wasted budget)
         cost = (fn * cost_fn_loss) + (fp * cost_fp_loss)
         costs.append(cost)
 
@@ -152,8 +199,12 @@ def optimize_threshold(y_test, y_pred_proba, cost_fn_loss=18000, cost_fp_loss=50
     }
 
 
-def get_feature_importance(model, feature_names, top_n=10):
-    """Extract feature importance from trained model."""
+def get_feature_importance(
+    model: Any, 
+    feature_names: List[str], 
+    top_n: int = 10
+) -> pd.DataFrame:
+    """Extracts and sorts feature importances from a trained model."""
     if hasattr(model, 'feature_importances_'):
         importance = model.feature_importances_
     elif hasattr(model, 'coef_'):
@@ -169,10 +220,10 @@ def get_feature_importance(model, feature_names, top_n=10):
     return importance_df
 
 
-def print_results(results):
-    """Print model results."""
+def print_results(results: Dict[str, Any]) -> None:
+    """Print performance evaluation results to the console."""
     print(f"\n{'='*60}")
-    print(f"{results['model_name']} Results")
+    print("{} Results".format(results['model_name']))
     print(f"{'='*60}")
     print(f"Training time: {results['train_time']:.2f}s")
     print(f"Accuracy:  {results['accuracy']:.4f}")

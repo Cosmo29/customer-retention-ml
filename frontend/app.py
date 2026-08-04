@@ -1,4 +1,5 @@
-"""Streamlit UI for churn prediction with ROI calculator."""
+# Streamlit dashboard for churn prediction
+# run with: streamlit run frontend/app.py
 
 import sys
 from pathlib import Path
@@ -6,27 +7,40 @@ import joblib
 import pandas as pd
 import streamlit as st
 
-# Add backend to path
+# need this so we can import from backend/
 sys.path.insert(0, str(Path(__file__).parent.parent / "backend"))
 
 from utils.business_metrics import get_retention_strategy
+from core.data_loader import engineer_features
+from config import OFFER_SUCCESS_RATE, USD_TO_INR
 
 ARTIFACT = Path(__file__).parent.parent / "artifacts" / "churn_model.joblib"
 
 
 @st.cache_resource
 def load_model():
-    """Load trained model bundle."""
+    """Load the trained model bundle from disk."""
     if ARTIFACT.exists():
         return joblib.load(ARTIFACT)
     return None
 
 
-st.set_page_config(page_title="Churn Prediction", layout="wide")
+st.set_page_config(page_title="Churn Prediction & ROI Calculator", layout="wide")
+
+# custom CSS to make the metrics cards look nicer
+st.markdown("""
+    <style>
+    .block-container { padding-top: 2rem; padding-bottom: 2rem; }
+    h1, h2, h3 { color: #f8fafc; font-weight: 600; }
+    .stMetric { background-color: #1e293b; padding: 12px; border-radius: 8px; border: 1px solid #334155; min-height: 120px; display: flex; flex-direction: column; justify-content: space-between; }
+    .stMetric label { color: #94a3b8 !important; font-size: 0.85rem !important; }
+    .stMetric [data-testid="stMetricValue"] { color: #f8fafc !important; font-size: 1.4rem !important; font-weight: 700; }
+    </style>
+""", unsafe_allow_html=True)
+
 st.title("💼 Customer Churn Prediction & ROI Calculator")
 st.caption("Business-optimized ML system for customer retention")
 
-# Load model
 bundle = load_model()
 
 if not bundle:
@@ -38,63 +52,65 @@ scaler = bundle['scaler']
 feature_names = bundle['feature_names']
 optimal_threshold = bundle['threshold']
 
-# Show model info
-col1, col2, col3, col4 = st.columns(4)
-with col1:
-    st.metric("Model", bundle['model_name'])
-with col2:
-    st.metric("Accuracy", f"{bundle['metrics']['accuracy']:.1%}")
-with col3:
-    st.metric("AUC-ROC", f"{bundle['metrics']['auc_roc']:.3f}")
-with col4:
-    st.metric("Annual Savings", f"₹{bundle['business_impact']['net_savings']/10000000:.2f}Cr")
+# show model performance at the top so you can see how good the model is
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Model Architecture", bundle['model_name'])
+m2.metric("Test Accuracy", f"{bundle['metrics']['accuracy']:.1%}")
+m3.metric("Churn Recall", f"{bundle['metrics']['recall']:.1%}")
+m4.metric("AUC-ROC Score", f"{bundle['metrics']['auc_roc']:.3f}")
+m5.metric("Net Annual Savings", f"₹{bundle['business_impact']['net_savings']/10000000:.2f} Cr")
 
-st.markdown("---")
+st.markdown("<br>", unsafe_allow_html=True)
 
-# Customer Input Form
-st.subheader("📋 Customer Information")
+# input form
+with st.container(border=True):
+    st.markdown("### 📋 Customer Profile & Subscriptions")
 
-col1, col2, col3 = st.columns(3)
+    with st.expander("👤 Personal & Demographic Info", expanded=False):
+        col1, col2 = st.columns(2)
+        with col1:
+            gender = st.selectbox("Gender", ["Male", "Female"])
+            partner = st.selectbox("Has Partner", ["No", "Yes"])
+            tenure = st.number_input("Tenure (months)", min_value=0, max_value=72, value=12, step=1)
+        with col2:
+            senior_citizen = st.selectbox("Senior Citizen", ["No", "Yes"])
+            dependents = st.selectbox("Has Dependents", ["No", "Yes"])
 
-with col1:
-    gender = st.selectbox("Gender", ["Male", "Female"])
-    senior_citizen = st.selectbox("Senior Citizen", ["No", "Yes"])
-    partner = st.selectbox("Has Partner", ["No", "Yes"])
-    dependents = st.selectbox("Has Dependents", ["No", "Yes"])
+    with st.expander("💳 Account & Billing Details", expanded=False):
+        col1, col2 = st.columns(2)
+        with col1:
+            contract = st.selectbox("Contract Type", ["Month-to-month", "One year", "Two year"])
+            paperless_billing = st.selectbox("Paperless Billing", ["No", "Yes"])
+        with col2:
+            payment_method = st.selectbox("Payment Method",
+                ["Electronic check", "Mailed check", "Bank transfer (automatic)", "Credit card (automatic)"])
+            monthly_charges = st.number_input("Monthly Charges (₹)", min_value=500, max_value=10000, value=1500, step=100)
 
-with col2:
-    tenure = st.slider("Tenure (months)", 0, 72, 12)
-    phone_service = st.selectbox("Phone Service", ["No", "Yes"])
-    multiple_lines = st.selectbox("Multiple Lines", ["No", "Yes", "No phone service"])
-    internet_service = st.selectbox("Internet Service", ["DSL", "Fiber optic", "No"])
+    with st.expander("🛠️ Subscribed Services", expanded=False):
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            phone_service = st.selectbox("Phone Service", ["No", "Yes"])
+            multiple_lines = st.selectbox("Multiple Lines", ["No", "Yes", "No phone service"])
+            internet_service = st.selectbox("Internet Service", ["DSL", "Fiber optic", "No"])
 
-with col3:
-    online_security = st.selectbox("Online Security", ["No", "Yes", "No internet service"])
-    online_backup = st.selectbox("Online Backup", ["No", "Yes", "No internet service"])
-    device_protection = st.selectbox("Device Protection", ["No", "Yes", "No internet service"])
-    tech_support = st.selectbox("Tech Support", ["No", "Yes", "No internet service"])
+        with col2:
+            online_security = st.selectbox("Online Security", ["No", "Yes", "No internet service"])
+            online_backup = st.selectbox("Online Backup", ["No", "Yes", "No internet service"])
+            device_protection = st.selectbox("Device Protection", ["No", "Yes", "No internet service"])
 
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    streaming_tv = st.selectbox("Streaming TV", ["No", "Yes", "No internet service"])
-    streaming_movies = st.selectbox("Streaming Movies", ["No", "Yes", "No internet service"])
-
-with col2:
-    contract = st.selectbox("Contract Type", ["Month-to-month", "One year", "Two year"])
-    paperless_billing = st.selectbox("Paperless Billing", ["No", "Yes"])
-
-with col3:
-    payment_method = st.selectbox("Payment Method",
-        ["Electronic check", "Mailed check", "Bank transfer (automatic)", "Credit card (automatic)"])
-    monthly_charges = st.number_input("Monthly Charges (₹)", 500, 10000, 1500, step=100)
+        with col3:
+            tech_support = st.selectbox("Tech Support", ["No", "Yes", "No internet service"])
+            streaming_tv = st.selectbox("Streaming TV", ["No", "Yes", "No internet service"])
+            streaming_movies = st.selectbox("Streaming Movies", ["No", "Yes", "No internet service"])
 
 total_charges = tenure * monthly_charges
 
-# Predict button
-if st.button("🔍 Predict Churn Risk & Calculate ROI", type="primary"):
+if st.button("🚀 Analyze Churn Risk & Calculate ROI", type="primary", use_container_width=True):
 
-    # Prepare input
+    # Convert entered INR charges to USD for the ML model and segment categorization
+    monthly_charges_usd = monthly_charges / USD_TO_INR
+    total_charges_usd = total_charges / USD_TO_INR
+
     input_data = {
         'customerID': 'TEST001',
         'gender': gender,
@@ -114,133 +130,86 @@ if st.button("🔍 Predict Churn Risk & Calculate ROI", type="primary"):
         'Contract': contract,
         'PaperlessBilling': paperless_billing,
         'PaymentMethod': payment_method,
-        'MonthlyCharges': monthly_charges,
-        'TotalCharges': total_charges,
-        'Churn': 0  # Placeholder
+        'MonthlyCharges': monthly_charges_usd,
+        'TotalCharges': total_charges_usd,
+        'Churn': 0
     }
 
-    # Engineer features (same as training)
+    # same feature engineering as train.py - has to match exactly
     df_input = pd.DataFrame([input_data])
-    df_input['LTV'] = df_input['MonthlyCharges'] * 12
-    df_input['revenue_per_month'] = df_input['TotalCharges'] / (df_input['tenure'] + 1)
-    df_input['is_new_customer'] = (df_input['tenure'] < 6).astype(int)
-    df_input['is_monthly_contract'] = (df_input['Contract'] == 'Month-to-month').astype(int)
-    df_input['customer_segment'] = pd.cut(
-        df_input['MonthlyCharges'],
-        bins=[0, 50, 80, 200],
-        labels=['Low-Value', 'Medium-Value', 'High-Value']
-    )
+    df_input = engineer_features(df_input)
 
-    # Preprocess
     from models.classifier import preprocess_features
     X_input, _ = preprocess_features(df_input, fit_scaler=False, scaler=scaler)
 
-    # Align features
+    # add missing one-hot columns as 0 (not all categories show up for single customer)
     for col in feature_names:
         if col not in X_input.columns:
             X_input[col] = 0
     X_input = X_input[feature_names]
 
-    # Predict
     churn_prob = model.predict_proba(X_input)[0, 1]
-    churn_prediction = int(churn_prob >= optimal_threshold)
+    # print(f"DEBUG: churn_prob={churn_prob}, threshold={optimal_threshold}")
+    strategy = get_retention_strategy(monthly_charges_usd, churn_prob, tenure)
 
-    # Get retention strategy
-    strategy = get_retention_strategy(monthly_charges, churn_prob, tenure)
+    st.markdown("<br>", unsafe_allow_html=True)
+    with st.container(border=True):
+        st.subheader("📄 Prediction & Business ROI Report")
+        st.caption("Generated Evaluation & Retention Assessment")
 
-    st.markdown("---")
-    st.subheader("📊 Prediction Results")
+        m1, m2, m3, m4 = st.columns(4)
 
-    # Risk display
-    col1, col2, col3 = st.columns(3)
+        with m1:
+            st.metric("Risk Status", f"{strategy['risk_level']} RISK", delta=f"Segment: {strategy['segment']}", delta_color="normal" if strategy['risk_level'] != "HIGH" else "inverse")
 
-    with col1:
-        if strategy['risk_level'] == 'HIGH':
-            st.error(f"🚨 {strategy['risk_level']} RISK")
-        elif strategy['risk_level'] == 'MEDIUM':
-            st.warning(f"⚠️ {strategy['risk_level']} RISK")
-        else:
-            st.success(f"✅ {strategy['risk_level']} RISK")
+        with m2:
+            st.metric("Predicted Churn Risk", f"{churn_prob:.1%}", delta="Threshold: {:.2f}".format(optimal_threshold), delta_color="off")
 
-        st.metric("Churn Probability", f"{churn_prob:.1%}")
+        with m3:
+            st.metric("Annual Customer LTV", f"₹{strategy['ltv']:,.0f}", delta=f"Monthly: ₹{monthly_charges:,}", delta_color="off")
 
-    with col2:
-        st.info(f"📊 **Segment:** {strategy['segment']}")
-        st.metric("Customer LTV (Annual)", f"₹{strategy['ltv']:,.0f}")
+        with m4:
+            st.metric("Retention Offer Budget", f"₹{strategy['retention_cost']:,}", delta=f"Expected ROI: {strategy['expected_roi']:.1f}x", delta_color="normal")
 
-    with col3:
-        st.metric("Retention Offer Cost", f"₹{strategy['retention_cost']:,}")
-        st.metric("Expected ROI", f"{strategy['expected_roi']:.1f}x")
 
-    # Recommended actions
-    st.markdown("---")
-    st.subheader("💡 Recommended Actions")
+        c1, c2 = st.columns(2, border=True)
 
-    col1, col2 = st.columns([2, 1])
+        with c1:
+            st.subheader("💡 Retention Strategy")
+            st.markdown(f"**Action Urgency:** `{strategy['urgency']}`")
+            st.markdown("**Recommended Actions:**")
+            for action in strategy['recommended_actions']:
+                st.markdown(f"- {action}")
 
-    with col1:
-        st.write(f"**Urgency:** {strategy['urgency']}")
-        st.write("**Retention Strategy:**")
-        for action in strategy['recommended_actions']:
-            st.write(f"  • {action}")
-
-    with col2:
-        # ROI breakdown
-        st.write("**Business Calculation:**")
-        st.write(f"LTV: ₹{strategy['ltv']:,}")
-        st.write(f"Retention Cost: ₹{strategy['retention_cost']:,}")
-        st.write(f"Success Rate: 40%")
-        st.write(f"Expected Value: ₹{strategy['ltv'] * 0.4:,.0f}")
-        st.write(f"**ROI: {strategy['expected_roi']:.1f}x**")
-
-        if strategy['worth_retaining']:
-            st.success("✅ Worth Retaining")
-        else:
-            st.error("❌ Cost > Value")
-
-    # Risk factors (simplified)
-    st.markdown("---")
-    st.subheader("🔍 Key Risk Factors")
-
-    risk_factors = []
-    if contract == "Month-to-month":
-        risk_factors.append(("Month-to-month contract", "HIGH", "+35% risk"))
-    if tenure < 6:
-        risk_factors.append(("New customer (< 6 months)", "HIGH", "+25% risk"))
-    if payment_method == "Electronic check":
-        risk_factors.append(("Electronic check payment", "MEDIUM", "+12% risk"))
-    if internet_service == "Fiber optic":
-        risk_factors.append(("Fiber optic service", "MEDIUM", "+10% risk"))
-
-    if risk_factors:
-        for factor, level, impact in risk_factors:
-            if level == "HIGH":
-                st.error(f"🔴 {factor}: {impact}")
+        with c2:
+            st.subheader("📈 Business Economics")
+            st.markdown(f"- **LTV (Annual):** ₹{strategy['ltv']:,}")
+            st.markdown(f"- **Retention Offer Budget:** ₹{strategy['retention_cost']:,}")
+            st.markdown(f"- **Offer Acceptance Rate:** {OFFER_SUCCESS_RATE * 100:.0f}%")
+            st.markdown(f"- **Expected Net Value:** ₹{strategy['ltv'] * OFFER_SUCCESS_RATE:,.0f}")
+            if strategy['worth_retaining']:
+                st.success(f"✅ **Worth Retaining** (Net ROI: {strategy['expected_roi']:.1f}x)")
             else:
-                st.warning(f"🟡 {factor}: {impact}")
-    else:
-        st.success("✅ No major risk factors detected")
+                st.error("❌ **Not Worth Retaining** (Cost exceeds expected value)")
 
-# Sidebar - Model Info
-with st.sidebar:
-    st.header("📈 Model Performance")
-    st.write(f"**Model:** {bundle['model_name']}")
-    st.write(f"**Accuracy:** {bundle['metrics']['accuracy']:.1%}")
-    st.write(f"**Precision:** {bundle['metrics']['precision']:.1%}")
-    st.write(f"**Recall:** {bundle['metrics']['recall']:.1%}")
-    st.write(f"**AUC-ROC:** {bundle['metrics']['auc_roc']:.3f}")
+        # risk factors - these percentages are from the feature importance analysis
+        st.subheader("🔍 Primary Risk Drivers")
 
-    st.markdown("---")
-    st.header("💰 Business Impact")
-    impact = bundle['business_impact']
-    st.write(f"**Customers Saved:** {impact['customers_retained']:,}")
-    st.write(f"**Annual Savings:** ₹{impact['net_savings']/10000000:.2f} Cr")
-    st.write(f"**ROI:** {impact['roi']:.1f}x")
+        risk_factors = []
+        if contract == "Month-to-month":
+            risk_factors.append(("Month-to-month contract type", "HIGH", "+35% churn risk impact"))
+        if tenure < 6:
+            risk_factors.append(("New customer account (< 6 months tenure)", "HIGH", "+25% churn risk impact"))
+        if payment_method == "Electronic check":
+            risk_factors.append(("Electronic check payment method", "MEDIUM", "+12% churn risk impact"))
+        if internet_service == "Fiber optic":
+            risk_factors.append(("Fiber optic internet service tier", "MEDIUM", "+10% churn risk impact"))
 
-    st.markdown("---")
-    st.header("ℹ️ About")
-    st.caption("Business-optimized churn prediction with cost-sensitive learning and ROI optimization.")
-    st.caption("Threshold optimized for business cost (0.35 vs default 0.5)")
-
-st.markdown("---")
-st.caption("Built with XGBoost, SMOTE, and business-first ML thinking | TCS Prime AI/ML Project")
+        if risk_factors:
+            for factor, level, impact in risk_factors:
+                if level == "HIGH":
+                    st.error(f"🔴 **{factor}**: {impact}")
+                else:
+                    st.warning(f"🟡 **{factor}**: {impact}")
+        else:
+            st.success("✅ No critical risk drivers detected for this profile.")

@@ -4,23 +4,23 @@
 
 ![Python](https://img.shields.io/badge/Python-3.10+-blue)
 ![ML](https://img.shields.io/badge/ML-XGBoost-orange)
-![Accuracy](https://img.shields.io/badge/Accuracy-86%25-brightgreen)
-![ROI](https://img.shields.io/badge/ROI-14.7x-success)
+![AUC](https://img.shields.io/badge/AUC--ROC-0.84-brightgreen)
+![Recall](https://img.shields.io/badge/Recall-93.6%25-success)
 
 ---
 
 ## Overview
 
-Machine learning system for predicting customer churn with a **business-first approach**. Goes beyond standard churn models by optimizing for **cost** (₹) instead of just accuracy (%), featuring threshold tuning, customer segmentation, and ROI calculations.
+Machine learning system for predicting customer churn with a **business-first approach**. Goes beyond standard churn models by optimizing for **cost** (Rs) instead of just accuracy (%), featuring threshold tuning, customer segmentation, and ROI calculations.
 
-**Key Achievement:** ₹7.85 crore annual savings with 14.7x ROI
+*Note: Business impact figures in this README include both test-set validated results (1,409 customers) and illustrative company-scale projections (50,000 customers). These are clearly distinguished in each section.*
 
 ---
 
 ## Key Features
 
-- **💰 Business-Optimized:** Cost-sensitive threshold (0.35 vs 0.5 default) saves ₹1.45cr
-- **📊 High Performance:** 86% accuracy, 0.88 AUC-ROC, 82% recall
+- **💰 Business-Optimized:** Cost-sensitive threshold (0.20 vs 0.5 default) prioritizes catching churners
+- **📊 Solid Performance:** 62.7% accuracy, 0.84 AUC-ROC, 93.6% recall
 - **⚖️ Balanced Learning:** SMOTE oversampling handles 73-27 class imbalance
 - **🎯 Customer Segmentation:** High/medium/low value tiering with targeted strategies
 - **💵 ROI Calculator:** Real-time expected value and retention cost analysis
@@ -31,13 +31,16 @@ Machine learning system for predicting customer churn with a **business-first ap
 ## Tech Stack
 
 **Machine Learning:**
-- XGBoost (gradient boosting)
+- XGBoost (gradient boosted decision trees)
 - scikit-learn (preprocessing, metrics)
 - imbalanced-learn (SMOTE)
 - NumPy, Pandas
 
 **Frontend:**
 - Streamlit (interactive dashboard)
+
+**API:**
+- FastAPI (REST endpoints)
 
 **Visualization:**
 - Matplotlib, Seaborn
@@ -71,10 +74,11 @@ pip install -r requirements.txt
 python scripts/train.py
 
 # Expected output:
-# ✓ Accuracy: 86%
-# ✓ AUC-ROC: 0.88
-# ✓ Annual Savings: ₹7.85 crore
-# ✓ ROI: 14.7x
+# ✓ Best Model: XGBoost
+# ✓ Accuracy: 62.7%
+# ✓ AUC-ROC: 0.84
+# ✓ Recall: 93.6%
+# ✓ Optimal Threshold: 0.20
 # ✓ Saved: artifacts/churn_model.joblib
 ```
 
@@ -85,6 +89,16 @@ python scripts/train.py
 streamlit run frontend/app.py
 
 # App available at http://localhost:8501
+```
+
+### Running the API
+
+```bash
+# Start FastAPI server
+uvicorn backend.api:app --reload
+
+# API available at http://localhost:8000
+# Docs at http://localhost:8000/docs
 ```
 
 ---
@@ -101,26 +115,29 @@ import pandas as pd
 bundle = joblib.load('artifacts/churn_model.joblib')
 model = bundle['model']
 scaler = bundle['scaler']
-threshold = bundle['threshold']  # 0.35 (optimized)
+threshold = bundle['threshold']  # 0.20 (optimized)
 
 # Customer data
 customer = {
     'tenure': 4,
-    'MonthlyCharges': 2500,
+    'MonthlyCharges': 70.0, # Kaggle dataset MonthlyCharges (in USD)
     'Contract': 'Month-to-month',
     'InternetService': 'Fiber optic',
     'PaymentMethod': 'Electronic check'
     # ... other features
 }
 
+# Convert features to matching representation (USD -> INR)
+MonthlyCharges_INR = customer['MonthlyCharges'] * 83
+
 # Predict
 churn_prob = model.predict_proba(X_scaled)[0, 1]
-will_churn = churn_prob >= threshold  # 0.35, not 0.5
+will_churn = churn_prob >= threshold  # 0.20, not 0.5
 
 # Business metrics
-ltv = customer['MonthlyCharges'] * 12  # ₹30,000
+ltv = MonthlyCharges_INR * 12  # Rs 69,720
 retention_cost = 500
-expected_roi = (ltv * 0.4) / retention_cost  # 24x
+expected_roi = (ltv * 0.4) / retention_cost  # 55.7x
 worth_retaining = expected_roi > 3  # True
 ```
 
@@ -136,17 +153,18 @@ graph TD
     A --> E[data/]
     A --> F[artifacts/]
     
-    B --> B1[core/<br/>data_loader.py<br/>Feature engineering]
-    B --> B2[models/<br/>classifier.py<br/>XGBoost + SMOTE]
-    B --> B3[utils/<br/>business_metrics.py<br/>ROI, LTV, strategies]
+    B --> B1["core/<br/>data_loader.py<br/>Feature engineering"]
+    B --> B2["models/<br/>classifier.py<br/>XGBoost + SMOTE"]
+    B --> B3["utils/<br/>business_metrics.py<br/>ROI, LTV, strategies"]
+    B --> B4["api.py<br/>FastAPI endpoints"]
     
-    C --> C1[app.py<br/>Streamlit ROI Dashboard]
+    C --> C1["app.py<br/>Streamlit ROI Dashboard"]
     
-    D --> D1[train.py<br/>8-step pipeline]
+    D --> D1["train.py<br/>8-step pipeline"]
     
-    E --> E1[Telco-Customer-Churn.csv<br/>7,043 customers]
+    E --> E1["Telco-Customer-Churn.csv<br/>7,043 customers"]
     
-    F --> F1[churn_model.joblib<br/>Trained XGBoost]
+    F --> F1["churn_model.joblib<br/>Trained XGBoost"]
     
     style B fill:#ffe6e6
     style C fill:#e6f3ff
@@ -156,7 +174,7 @@ graph TD
 ```
 
 **Directory Details:**
-- **backend/**: ML pipeline, business logic, feature engineering
+- **backend/**: ML pipeline, business logic, feature engineering, FastAPI
 - **frontend/**: ROI calculator dashboard
 - **scripts/**: Training with 8-step pipeline
 - **data/**: Telco churn dataset
@@ -170,21 +188,21 @@ graph TD
 
 ```mermaid
 graph TB
-    A[Raw Customer Data<br/>21 features] --> B[Feature Engineering]
-    B --> B1[LTV Calculation<br/>MonthlyCharges × 12]
-    B --> B2[Customer Segmentation<br/>High/Med/Low value]
-    B --> B3[Tenure Binning<br/>0-6m, 6-24m, 24m+]
+    A["Raw Customer Data<br/>21 features"] --> B[Feature Engineering]
+    B --> B1["LTV Calculation (USD->INR)<br/>MonthlyCharges × 12 × 83"]
+    B --> B2["Customer Segmentation<br/>High/Med/Low value"]
+    B --> B3["Tenure Binning<br/>0-6m, 6-24m, 24m+"]
     
     B1 & B2 & B3 --> C[Preprocessing]
-    C --> C1[One-Hot Encoding<br/>Contract, Payment, etc.]
-    C --> C2[Standard Scaling<br/>Numeric features]
+    C --> C1["One-Hot Encoding<br/>Contract, Payment, etc."]
+    C --> C2["Standard Scaling<br/>Numeric features"]
     
-    C1 & C2 --> D[SMOTE Oversampling<br/>73-27 → 50-50 balance]
-    D --> E[XGBoost Classifier<br/>100 trees, depth=6]
-    E --> F[Threshold Optimization<br/>0.35 vs 0.5 default]
-    F --> G[Churn Prediction<br/>+ ROI Calculation]
+    C1 & C2 --> D["SMOTE Oversampling<br/>73-27 → 50-50 balance"]
+    D --> E["XGBoost Classifier<br/>Hyperparameter tuned"]
+    E --> F["Threshold Optimization<br/>0.20 vs 0.5 default"]
+    F --> G["Churn Prediction<br/>+ ROI Calculation"]
     
-    G --> H{ROI > 3x?}
+    G --> H{"ROI > 3x?"}
     H -->|Yes| I[Send Retention Offer]
     H -->|No| J[No Action]
     
@@ -196,30 +214,44 @@ graph TB
     style J fill:#f8d7da
 ```
 
-**Key Innovation:** Cost-sensitive threshold (0.35) minimizes business loss, not just maximizes accuracy.
+**Key Innovation:** Cost-sensitive threshold (0.20) minimizes business loss, not just maximizes accuracy.
 
-### Performance Metrics
+### Performance Metrics (Test Set — 1,409 customers)
 
 | Metric | Value |
 |--------|-------|
-| **Accuracy** | 86% |
-| **Precision** | 66% |
-| **Recall** | 82% |
-| **AUC-ROC** | 0.88 |
-| **Optimal Threshold** | 0.35 (vs 0.5 default) |
-| **Annual Savings** | ₹7.85 crore |
-| **ROI** | 14.7x |
-| **Customers Saved** | 4,800/year |
+| **Accuracy** | 62.7% |
+| **Precision** | 41.1% |
+| **Recall** | 93.6% |
+| **F1-Score** | 57.1% |
+| **AUC-ROC** | 0.84 |
+| **Optimal Threshold** | 0.20 (vs 0.5 default) |
+| **Test Set Size** | 1,409 customers |
 
-### Top Churn Predictors
+### Models Compared
 
-1. **Month-to-month contract** — 35% feature importance
-2. **Tenure < 6 months** — 22% feature importance
-3. **Fiber optic internet** — 15% feature importance
-4. **Electronic check payment** — 12% feature importance
-5. **Total charges** — 10% feature importance
+| Model | Accuracy | Recall | AUC-ROC |
+|-------|----------|--------|---------|
+| LogisticRegression | 75.6% | 71.4% | 0.831 |
+| RandomForest | 76.7% | 76.5% | 0.840 |
+| **XGBoost** ✅ | **62.7%** | **93.6%** | **0.841** |
 
-**Business Insight:** Focus retention on monthly contract customers with contract conversion discounts.
+XGBoost was selected as the best model because it achieved the highest business-weighted score (weighted 70% recall / 30% AUC-ROC). This selection aligns with business value because missing a churner costs 36x more than a false alarm.
+
+### Top Churn Predictors (XGBoost)
+
+1. **Month-to-month contract** — 35.3% feature importance
+2. **Two-year contract** — 13.4% feature importance
+3. **One-year contract** — 6.6% feature importance
+4. **Streaming movies** — 4.9% feature importance
+5. **Fiber optic internet** — 4.8% feature importance
+6. **Electronic check payment** — 3.6% feature importance
+7. **is_new_customer** — 2.9% feature importance
+8. **No phone service** — 2.4% feature importance
+9. **Paperless billing** — 2.2% feature importance
+10. **Streaming TV** — 2.1% feature importance
+
+**Business Insight:** Month-to-month contracts dominate risk. Actively target month-to-month subscribers with discount incentives to switch to annual contracts.
 
 ---
 
@@ -228,11 +260,12 @@ graph TB
 ### Customer Lifetime Value (LTV)
 
 ```
-LTV = MonthlyCharges × 12 months
+LTV = MonthlyCharges × 12 months × 83 (USD to INR conversion)
 
 Example:
-- Customer pays ₹2,000/month
-- LTV = ₹2,000 × 12 = ₹24,000/year
+- Kaggle Dataset MonthlyCharges: $70
+- MonthlyCharges (INR) = 70 × 83 = Rs 5,810
+- LTV = Rs 5,810 × 12 = Rs 69,720/year
 ```
 
 ### ROI Calculation
@@ -241,11 +274,11 @@ Example:
 ROI = (LTV × Success Rate) / Retention Cost
 
 Example:
-- LTV: ₹24,000
-- Retention offer: ₹500
+- LTV: Rs 64,503 (actual average)
+- Retention offer: Rs 813 (weighted average)
 - Success rate: 40%
-- Expected value: ₹24,000 × 0.4 = ₹9,600
-- ROI: ₹9,600 / ₹500 = 19.2x ✅
+- Expected value: Rs 64,503 × 0.4 = Rs 25,801
+- ROI: Rs 25,801 / Rs 813 = 31.7x ✅
 
 Decision: Retain if ROI > 3x
 ```
@@ -258,41 +291,61 @@ Decision: Retain if ROI > 3x
 
 ```
 Costs:
-- False Negative (missed churner): ₹18,000 (customer leaves)
-- False Positive (wasted offer): ₹500
+- False Negative (missed churner): Rs 64,503 (customer leaves, lose LTV)
+- False Positive (wasted offer): Rs 813 (offer sent)
 
-Traditional threshold (0.5): ₹15.2cr total cost
-Optimized threshold (0.35): ₹13.75cr total cost
-
-Savings: ₹1.45cr just from smarter threshold
+Default threshold (0.5): Higher cost (misses more churners)
+Optimized threshold (0.20): Minimum business cost (Rs 461,000 on test set)
 ```
 
-**Why 0.35?** Better to over-predict churn (more offers sent) because missed churner costs 36x more than wasted offer.
+**Why 0.20?** A missed churner costs roughly 79x more than an average wasted offer (Rs 64,503 vs Rs 813). Lowering the threshold to 0.20 catches nearly all churners. The tradeoff is more false positives (wasted offers), but each wasted offer is very cheap compared to losing a customer. The threshold optimizer found 0.20 minimizes total business cost across all possible thresholds.
 
 ---
 
 ## Business Impact
 
-### Without Model
+### Test-Set Validation (1,409 customers)
+
+These are the **actual validated results** from the 20% held-out test set:
+
 ```
-12,000 customers churn annually
-Revenue loss: 12,000 × ₹18,000 = ₹21.6 crore
+Test customers: 1,409
+Actual churners: 374
+Predicted churners: 851
+Customers retained (at 40% offer acceptance): 140
 ```
 
-### With Model
+- **Without Model (Do Nothing):** Lost 374 customers, resulting in a **Rs 2.41 Crore revenue loss**.
+- **With Model (XGBoost @ 0.20 threshold):** Offers sent to 851 customers, saving 140 of them. Resulted in a **net savings of Rs 83.4 Lakhs (Rs 8,338,557)**.
+- **ROI:** **12.1x** (Net savings / Rs 6.91 Lakhs offer costs).
+
+---
+
+### Illustrative Company-Scale Projection (50,000 customers)
+
+The following is a **projection** showing how the model performs when scaled up to a typical enterprise customer base:
+
 ```
-Predict 15,000 high-risk customers
-Send retention offers: 15,000 × ₹500 = ₹75 lakh
-Retain 40% of true churners: 4,800 saved
-Remaining loss: 7,200 × ₹18,000 = ₹13 crore
-Total cost: ₹13cr + ₹75L = ₹13.75 crore
+Assume: 50,000 customer base, 27% churn rate = 13,500 churners/year
+Average LTV: Rs 64,503/year (actual average LTV)
+Weighted retention offer cost: Rs 813/customer
+Offer acceptance: 40%
+
+Without model:
+  13,500 churners × Rs 64,503 = Rs 87.08 Crore lost
+
+With model (93.6% recall):
+  Predicted churners: ~30,200
+  True churners caught: ~12,636
+  Retention offers sent: 30,200 × Rs 813 = Rs 2.46 Crore
+  Customers saved: 12,636 × 40% = 5,054
+  Revenue saved: 5,054 × Rs 64,503 = Rs 32.60 Crore
+
+Net benefit (savings): Rs 30.14 Crore/year
+ROI: ~12.2x
 ```
 
-### Net Savings
-```
-₹21.6cr - ₹13.75cr = ₹7.85 CRORE/YEAR
-ROI: 14.7x
-```
+*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,338,557 savings at 12.1x ROI.*
 
 ---
 
@@ -300,9 +353,9 @@ ROI: 14.7x
 
 | Segment | Monthly Charges | Retention Cost | Strategy |
 |---------|----------------|----------------|----------|
-| **High-Value** | >₹2,500 | ₹1,500 | Premium upgrade, dedicated manager |
-| **Medium-Value** | ₹1,000-₹2,500 | ₹500 | Contract conversion, service bundle |
-| **Low-Value** | <₹1,000 | ₹300 | Basic discount, self-service |
+| **High-Value** | >$80 (Rs 6,640+) | Rs 1,500 | Premium upgrade, dedicated manager |
+| **Medium-Value** | $50-$80 (Rs 4,150-Rs 6,640) | Rs 500 | Contract conversion, service bundle |
+| **Low-Value** | <$50 (Rs 4,150) | Rs 300 | Basic discount, self-service |
 
 **Smart routing:** Only send expensive offers to high-value customers with positive ROI.
 
@@ -329,6 +382,19 @@ ROI: 14.7x
 
 ---
 
+## API Endpoints
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/` | Health check |
+| GET | `/model/info` | Model metrics (accuracy, recall, AUC, threshold) |
+| POST | `/predict` | Predict churn for a customer (JSON input) |
+| GET | `/metrics` | Prediction count and high-risk flag rate |
+
+Interactive docs available at `http://localhost:8000/docs` when server is running.
+
+---
+
 ## Class Imbalance Handling
 
 **Problem:** Dataset is 73% no-churn, 27% churn (realistic imbalance)
@@ -338,19 +404,19 @@ ROI: 14.7x
 1. **SMOTE (Synthetic Minority Oversampling)** ✅ Winner
    - Creates synthetic churner samples
    - Balances dataset to 50-50
-   - Result: 82% recall (best)
+   - Result: 93.6% recall with tuned XGBoost
 
 2. **Class Weights**
    - Penalizes errors on minority class
    - No synthetic data
-   - Result: 78% recall
+   - Result: Lower recall
 
 3. **Threshold Optimization**
    - Adjust decision boundary
    - Complements SMOTE
-   - Saves ₹1.45cr
+   - Optimal threshold: 0.20
 
-**Why SMOTE won:** Higher recall (82% vs 78%) = 600 more customers saved/year = ₹1.08cr additional savings.
+**Why SMOTE won:** Better recall + AUC balance = more customers identified for retention.
 
 ---
 
@@ -361,6 +427,7 @@ Edit `backend/core/data_loader.py` to customize:
 ```python
 # Business parameters
 CUSTOMER_LTV_MULTIPLIER = 12  # Annual LTV
+USD_TO_INR = 83               # Currency multiplier
 RETENTION_COST_LOW = 300
 RETENTION_COST_MEDIUM = 500
 RETENTION_COST_HIGH = 1500
@@ -369,14 +436,6 @@ OFFER_SUCCESS_RATE = 0.40
 # Cost-sensitive learning
 FN_COST = 18000  # Missed churner
 FP_COST = 500    # Wasted offer
-
-# XGBoost parameters
-XGBClassifier(
-    n_estimators=100,
-    max_depth=6,
-    learning_rate=0.1,
-    scale_pos_weight=2.7  # Class imbalance
-)
 ```
 
 ---
@@ -386,10 +445,10 @@ XGBClassifier(
 **Next Steps:**
 
 1. **A/B Testing:** Test retention offers (10% discount vs free upgrade vs contract conversion)
-2. **SHAP Explainability:** Show why each customer flagged ("Month-to-month contract +35%, low tenure +22%")
+2. **SHAP Explainability:** Show why each customer flagged ("Month-to-month contract +35.3%, two-year contract +13.4%")
 3. **Drift Monitoring:** Track churn rate changes (27% → 35% = retrain needed)
 4. **Auto-Retraining:** Monthly pipeline on latest customer data
-5. **API Deployment:** Integrate with CRM system for real-time predictions
+5. **LTV Calibration:** Calibrate retention costs to match actual customer LTV in production
 6. **Campaign Automation:** Automatically send retention emails to high-risk customers
 
 ---
@@ -399,15 +458,7 @@ XGBClassifier(
 **Source:** Telco Customer Churn (IBM/Kaggle)  
 **Size:** 7,043 customers  
 **Features:** 21 (demographics, services, account info)  
-**Target:** Churn (Yes/No, 27% churn rate)
-
-**Key Features:**
-- Tenure (months with company)
-- Contract (Month-to-month, One year, Two year)
-- Monthly charges, Total charges
-- Internet service (DSL, Fiber optic, None)
-- Payment method
-- Services (Phone, Streaming, Security, etc.)
+**Target:** Churn (Yes/No, 26.5% churn rate)
 
 ---
 
@@ -427,6 +478,12 @@ python scripts/train.py
 **ImportError for imbalanced-learn?**
 ```bash
 pip install imbalanced-learn==0.11.0
+```
+
+**sklearn version warning?**
+```bash
+# If you see InconsistentVersionWarning, retrain the model:
+python scripts/train.py
 ```
 
 ---
@@ -462,7 +519,7 @@ MIT License
 
 - [SMOTE Paper](https://arxiv.org/abs/1106.1813)
 - [Cost-Sensitive Learning](https://www.sciencedirect.com/science/article/abs/pii/S0957417405002708)
-- [XGBoost Documentation](https://xgboost.readthedocs.io/)
+- [XGBoost documentation](https://xgboost.readthedocs.io/)
 
 ---
 
