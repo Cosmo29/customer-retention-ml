@@ -2,10 +2,10 @@
 CUSTOMER_LTV_MONTHS = 12
 USD_TO_INR = 83
 
-# Retention offer costs (₹) - based on customer segment
-RETENTION_OFFER_LOW = 300      # Low-value: discount voucher
-RETENTION_OFFER_MID = 500      # Mid-value: bill credit + support
-RETENTION_OFFER_HIGH = 1500    # High-value: premium perks package
+# Retention offer percentages of segment avg LTV
+RETENTION_PCT_LOW = 0.10      # Low-value: 10% of avg LTV
+RETENTION_PCT_MID = 0.15      # Mid-value: 15% of avg LTV
+RETENTION_PCT_HIGH = 0.20     # High-value: 20% of avg LTV
 
 # Historical acceptance rate from pilot program
 OFFER_SUCCESS_RATE = 0.40

@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "backend"))
 
 from core.data_loader import (
     load_data, clean_data, engineer_features,
-    calculate_churn_rate, get_customer_segments, print_data_summary
+    calculate_churn_rate, get_customer_segments, print_data_summary,
+    calculate_retention_offers
 )
 from models.classifier import (
     preprocess_features, handle_imbalance, train_model,
@@ -23,7 +24,6 @@ from utils.business_metrics import calculate_business_impact, print_business_imp
 
 from config import (
     RANDOM_STATE, TEST_SIZE,
-    RETENTION_OFFER_LOW, RETENTION_OFFER_MID, RETENTION_OFFER_HIGH,
     OFFER_SUCCESS_RATE
 )
 
@@ -174,14 +174,20 @@ def main():
     avg_ltv = round(df['LTV'].mean())
     print(f"\nAverage Customer LTV (USD->INR): Rs {avg_ltv:,}")
 
+    # Calculate dynamic retention offers based on segment average LTV
+    retention_offers = calculate_retention_offers(df)
+    print(f"\nDynamic Retention Offers (segment-based):")
+    for segment, offer_cost in retention_offers.items():
+        print(f"  {segment}: Rs {offer_cost:,.0f}")
+
     # weighted retention cost based on actual segment distribution
     # instead of flat ₹500 for everyone
     segment_counts = df['customer_segment'].value_counts()
     total = len(df)
     weighted_retention_cost = round(
-        (segment_counts.get('Low-Value', 0) / total * RETENTION_OFFER_LOW) +
-        (segment_counts.get('Medium-Value', 0) / total * RETENTION_OFFER_MID) +
-        (segment_counts.get('High-Value', 0) / total * RETENTION_OFFER_HIGH)
+        (segment_counts.get('Low-Value', 0) / total * retention_offers['Low-Value']) +
+        (segment_counts.get('Medium-Value', 0) / total * retention_offers['Medium-Value']) +
+        (segment_counts.get('High-Value', 0) / total * retention_offers['High-Value'])
     )
     print(f"Weighted Retention Cost (segment-based): Rs {weighted_retention_cost:,}")
 
@@ -193,7 +199,7 @@ def main():
         success_rate=OFFER_SUCCESS_RATE
     )
 
-    print_business_impact(impact)
+    print_business_impact(impact, retention_offers=retention_offers)
 
     # ========== STEP 8: SAVE ==========
     print("\n" + "="*70)
@@ -206,6 +212,7 @@ def main():
         'feature_names': X_train_processed.columns.tolist(),
         'model_name': best['model_name'],
         'threshold': threshold_results['optimal_threshold'],
+        'retention_offers': retention_offers,
         'metrics': {
             'accuracy': best['accuracy'],
             'auc_roc': best['auc_roc'],

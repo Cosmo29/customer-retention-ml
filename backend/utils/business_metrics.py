@@ -8,9 +8,6 @@ from sklearn.metrics import confusion_matrix
 from config import (
     CUSTOMER_LTV_MONTHS,
     USD_TO_INR,
-    RETENTION_OFFER_LOW,
-    RETENTION_OFFER_MID,
-    RETENTION_OFFER_HIGH,
     OFFER_SUCCESS_RATE,
     SEGMENT_BINS,
     SEGMENT_LABELS
@@ -104,12 +101,16 @@ def calculate_customer_roi(
 def get_retention_strategy(
     monthly_charges: float, 
     churn_prob: float, 
-    tenure: int
+    tenure: int,
+    retention_offers: Dict[str, float] = None
 ) -> Dict[str, Any]:
     """Selects the segment-specific retention strategy based on monthly charges and risk."""
+    if retention_offers is None:
+        retention_offers = {'Low-Value': 300.0, 'Medium-Value': 500.0, 'High-Value': 1500.0}
+
     if monthly_charges > SEGMENT_BINS[2]:
         segment = SEGMENT_LABELS[2]
-        retention_cost = RETENTION_OFFER_HIGH
+        retention_cost = retention_offers[segment]
         strategy = [
             'Offer 20% discount on annual contract',
             'Assign dedicated account manager',
@@ -117,7 +118,7 @@ def get_retention_strategy(
         ]
     elif monthly_charges > SEGMENT_BINS[1]:
         segment = SEGMENT_LABELS[1]
-        retention_cost = RETENTION_OFFER_MID
+        retention_cost = retention_offers[segment]
         strategy = [
             'Offer 15% discount on annual contract',
             'Free device upgrade',
@@ -125,7 +126,7 @@ def get_retention_strategy(
         ]
     else:
         segment = SEGMENT_LABELS[0]
-        retention_cost = RETENTION_OFFER_LOW
+        retention_cost = retention_offers[segment]
         strategy = [
             'Offer 10% discount',
             'Free tech support session',
@@ -157,8 +158,11 @@ def get_retention_strategy(
     }
 
 
-def print_business_impact(impact: Dict[str, Any]) -> None:
+def print_business_impact(impact: Dict[str, Any], retention_offers: Dict[str, float] = None) -> None:
     """Print business impact summary details to the console."""
+    if retention_offers is None:
+        retention_offers = {'Low-Value': 300.0, 'Medium-Value': 500.0, 'High-Value': 1500.0}
+
     print(f"\n{'='*70}")
     print("BUSINESS IMPACT ANALYSIS")
     print(f"{'='*70}")
@@ -178,9 +182,9 @@ def print_business_impact(impact: Dict[str, Any]) -> None:
     print(f"{'-'*70}")
     print(f"Offers sent: {impact['predicted_churners']:,}")
     print(f"\nRetention Strategy by Segment:")
-    print(f"  Low-Value (Rs {RETENTION_OFFER_LOW} offer):    ~{impact['predicted_churners'] * 0.33:.0f} customers")
-    print(f"  Medium-Value (Rs {RETENTION_OFFER_MID} offer): ~{impact['predicted_churners'] * 0.30:.0f} customers")
-    print(f"  High-Value (Rs {RETENTION_OFFER_HIGH} offer): ~{impact['predicted_churners'] * 0.37:.0f} customers")
+    print(f"  Low-Value (Rs {retention_offers['Low-Value']:.0f} offer):    ~{impact['predicted_churners'] * 0.33:.0f} customers")
+    print(f"  Medium-Value (Rs {retention_offers['Medium-Value']:.0f} offer): ~{impact['predicted_churners'] * 0.30:.0f} customers")
+    print(f"  High-Value (Rs {retention_offers['High-Value']:.0f} offer): ~{impact['predicted_churners'] * 0.37:.0f} customers")
     print(f"Offer cost: Rs {impact['offer_costs']:,.0f}")
     print(f"Customers retained: {impact['customers_retained']:,}")
     print(f"Customers still lost: {impact['customers_still_lost']:,}")

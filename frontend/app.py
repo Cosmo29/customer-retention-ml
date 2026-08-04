@@ -148,9 +148,10 @@ if st.button("🚀 Analyze Churn Risk & Calculate ROI", type="primary", use_cont
             X_input[col] = 0
     X_input = X_input[feature_names]
 
+    retention_offers = bundle.get('retention_offers')
     churn_prob = model.predict_proba(X_input)[0, 1]
     # print(f"DEBUG: churn_prob={churn_prob}, threshold={optimal_threshold}")
-    strategy = get_retention_strategy(monthly_charges_usd, churn_prob, tenure)
+    strategy = get_retention_strategy(monthly_charges_usd, churn_prob, tenure, retention_offers=retention_offers)
 
     st.markdown("<br>", unsafe_allow_html=True)
     with st.container(border=True):

@@ -155,14 +155,15 @@ def predict_churn(customer: CustomerData) -> PredictionResponse:
 
     # get prediction
     churn_prob = model_bundle['model'].predict_proba(X_input)[0, 1]
-    # using optimized threshold (0.35) because missing a churner costs 36x more than a wasted offer
+    # using optimized threshold because missing a churner costs much more than a wasted offer
     will_churn = bool(churn_prob >= model_bundle['threshold'])
 
     prediction_count += 1
     if will_churn:
         high_risk_count += 1
 
-    strategy = get_retention_strategy(customer.MonthlyCharges, float(churn_prob), customer.tenure)
+    retention_offers = model_bundle.get('retention_offers')
+    strategy = get_retention_strategy(customer.MonthlyCharges, float(churn_prob), customer.tenure, retention_offers=retention_offers)
     # recalculate ltv here too for the response (strategy already has it but being explicit)
     cust_ltv = customer.MonthlyCharges * USD_TO_INR * CUSTOMER_LTV_MONTHS
 

@@ -10,9 +10,9 @@ import pandas as pd
 from config import (
     CUSTOMER_LTV_MONTHS,
     OFFER_SUCCESS_RATE,
-    RETENTION_OFFER_HIGH,
-    RETENTION_OFFER_LOW,
-    RETENTION_OFFER_MID,
+    RETENTION_PCT_LOW,
+    RETENTION_PCT_MID,
+    RETENTION_PCT_HIGH,
     SEGMENT_BINS,
     SEGMENT_LABELS,
     USD_TO_INR,
@@ -105,3 +105,13 @@ def print_data_summary(df: pd.DataFrame) -> None:
     print(f"\nChurn rate: {df['Churn'].mean():.2%}")
     print(f"\nMissing values:")
     print(df.isnull().sum().sum())
+
+
+def calculate_retention_offers(df: pd.DataFrame) -> Dict[str, float]:
+    """Calculate segment-specific retention offer costs based on a percentage of their average LTV."""
+    avg_ltv = df.groupby('customer_segment', observed=False)['LTV'].mean()
+    return {
+        'Low-Value': float(round(avg_ltv.get('Low-Value', 0.0) * RETENTION_PCT_LOW)),
+        'Medium-Value': float(round(avg_ltv.get('Medium-Value', 0.0) * RETENTION_PCT_MID)),
+        'High-Value': float(round(avg_ltv.get('High-Value', 0.0) * RETENTION_PCT_HIGH))
+    }
