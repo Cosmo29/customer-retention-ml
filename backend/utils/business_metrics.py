@@ -1,7 +1,5 @@
-# Business metrics and ROI calculations
-# This is the "why should we even bother" part of the project
+"""Business metrics and ROI calculations."""
 
-from typing import Any, Dict, Union
 import numpy as np
 import pandas as pd
 from sklearn.metrics import confusion_matrix
@@ -14,49 +12,29 @@ from config import (
 )
 
 
-def calculate_business_impact(
-    y_test: pd.Series, 
-    y_pred: np.ndarray, 
-    customer_ltv_avg: float = 18000.0, 
-    retention_cost: float = 500.0, 
-    success_rate: float = OFFER_SUCCESS_RATE
-) -> Dict[str, Union[int, float]]:
-    """
-    Compares the business impact of a baseline (do nothing) vs deploying the churn prediction model.
-    
-    Args:
-        y_test: Actual labels.
-        y_pred: Predicted labels.
-        customer_ltv_avg: Average customer lifetime value.
-        retention_cost: Average retention cost.
-        success_rate: Acceptance probability of retention offers.
-        
-    Returns:
-        Dictionary of financial and customer retention metrics.
-    """
+def calculate_business_impact(y_test, y_pred, customer_ltv_avg=18000, retention_cost=500, success_rate=OFFER_SUCCESS_RATE):
+    """Calculate ROI comparing do-nothing vs model-driven retention."""
     tn, fp, fn, tp = confusion_matrix(y_test, y_pred).ravel()
 
     total_customers = len(y_test)
     actual_churners = y_test.sum()
 
-    # baseline (do nothing): lost LTV for all churners
+    # Baseline: do nothing, lose all churners
     revenue_loss_without_model = actual_churners * customer_ltv_avg
 
-    # model-driven strategy: send offers to predicted churners
+    # With model: send offers to predicted churners
     predicted_churners = y_pred.sum()
     offer_costs = predicted_churners * retention_cost
 
-    # only true positives accept offers at the assumed success_rate
     customers_retained = int(tp * success_rate)
     revenue_saved = customers_retained * customer_ltv_avg
 
-    # remaining losses: false negatives + failed conversion true positives
     customers_still_lost = fn + (tp - customers_retained)
     revenue_loss_with_model = customers_still_lost * customer_ltv_avg
 
     total_cost_with_model = offer_costs + revenue_loss_with_model
     net_savings = revenue_loss_without_model - total_cost_with_model
-    roi = net_savings / (offer_costs if offer_costs > 0 else 1.0)
+    roi = net_savings / offer_costs if offer_costs > 0 else 0
 
     return {
         'total_customers': total_customers,
@@ -77,13 +55,8 @@ def calculate_business_impact(
     }
 
 
-def calculate_customer_roi(
-    monthly_charges: float, 
-    tenure: int, 
-    retention_cost: float, 
-    success_rate: float = OFFER_SUCCESS_RATE
-) -> Dict[str, Any]:
-    """Calculates single-customer ROI to justify retention intervention."""
+def calculate_customer_roi(monthly_charges, tenure, retention_cost, success_rate=OFFER_SUCCESS_RATE):
+    """Calculate single-customer ROI."""
     ltv = monthly_charges * USD_TO_INR * CUSTOMER_LTV_MONTHS
     expected_value = ltv * success_rate
     roi = expected_value / retention_cost if retention_cost > 0 else 0.0
@@ -98,15 +71,10 @@ def calculate_customer_roi(
     }
 
 
-def get_retention_strategy(
-    monthly_charges: float, 
-    churn_prob: float, 
-    tenure: int,
-    retention_offers: Dict[str, float] = None
-) -> Dict[str, Any]:
-    """Selects the segment-specific retention strategy based on monthly charges and risk."""
+def get_retention_strategy(monthly_charges, churn_prob, tenure, retention_offers=None):
+    """Get segment-specific retention strategy."""
     if retention_offers is None:
-        retention_offers = {'Low-Value': 300.0, 'Medium-Value': 500.0, 'High-Value': 1500.0}
+        retention_offers = {'Low-Value': 300, 'Medium-Value': 500, 'High-Value': 1500}
 
     if monthly_charges > SEGMENT_BINS[2]:
         segment = SEGMENT_LABELS[2]
@@ -158,10 +126,10 @@ def get_retention_strategy(
     }
 
 
-def print_business_impact(impact: Dict[str, Any], retention_offers: Dict[str, float] = None) -> None:
-    """Print business impact summary details to the console."""
+def print_business_impact(impact, retention_offers=None):
+    """Print business impact summary."""
     if retention_offers is None:
-        retention_offers = {'Low-Value': 300.0, 'Medium-Value': 500.0, 'High-Value': 1500.0}
+        retention_offers = {'Low-Value': 300, 'Medium-Value': 500, 'High-Value': 1500}
 
     print(f"\n{'='*70}")
     print("BUSINESS IMPACT ANALYSIS")

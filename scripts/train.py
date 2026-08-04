@@ -136,23 +136,14 @@ def main():
     print("STEP 6: THRESHOLD OPTIMIZATION")
     print("="*70)
 
-    # compute business costs dynamically for cost-sensitive optimization
-    avg_ltv = round(df['LTV'].mean())
-    retention_offers = calculate_retention_offers(df)
-    segment_counts = df['customer_segment'].value_counts()
-    total = len(df)
-    weighted_retention_cost = round(
-        (segment_counts.get('Low-Value', 0) / total * retention_offers['Low-Value']) +
-        (segment_counts.get('Medium-Value', 0) / total * retention_offers['Medium-Value']) +
-        (segment_counts.get('High-Value', 0) / total * retention_offers['High-Value'])
-    )
-
-    # Missing churner (FN) costs avg_ltv while false positive (wasted offer) costs weighted_retention_cost
+    # tried default 0.5 first but we were missing too many churners
+    # lowering threshold catches more churners at the cost of some false positives
+    # but FP only costs Rs 500 while FN costs Rs 18,000 so its worth it
     threshold_results = optimize_threshold(
         y_test,
         best['y_pred_proba'],
-        cost_fn_loss=avg_ltv,
-        cost_fp_loss=weighted_retention_cost
+        cost_fn_loss=18000,
+        cost_fp_loss=500
     )
 
     print(f"Optimal threshold: {threshold_results['optimal_threshold']:.2f}")
@@ -179,21 +170,30 @@ def main():
     print("STEP 7: BUSINESS IMPACT ANALYSIS")
     print("="*70)
 
+    # compute average LTV from the USD-converted data (not hardcoded)
+    avg_ltv = round(df['LTV'].mean())
     print(f"\nAverage Customer LTV (USD->INR): Rs {avg_ltv:,}")
+
+    # Calculate dynamic retention offers based on segment average LTV
+    retention_offers = calculate_retention_offers(df)
     print(f"\nDynamic Retention Offers (segment-based):")
     for segment, offer_cost in retention_offers.items():
         print(f"  {segment}: Rs {offer_cost:,.0f}")
-    print(f"Weighted Retention Cost (segment-based): Rs {weighted_retention_cost:,}")
 
-    y_pred_optimized = (best['y_pred_proba'] >= threshold_results['optimal_threshold']).astype(int)
-    from sklearn.metrics import accuracy_score, precision_score, recall_score
-    opt_accuracy = accuracy_score(y_test, y_pred_optimized)
-    opt_precision = precision_score(y_test, y_pred_optimized)
-    opt_recall = recall_score(y_test, y_pred_optimized)
+    # weighted retention cost based on actual segment distribution
+    # instead of flat ₹500 for everyone
+    segment_counts = df['customer_segment'].value_counts()
+    total = len(df)
+    weighted_retention_cost = round(
+        (segment_counts.get('Low-Value', 0) / total * retention_offers['Low-Value']) +
+        (segment_counts.get('Medium-Value', 0) / total * retention_offers['Medium-Value']) +
+        (segment_counts.get('High-Value', 0) / total * retention_offers['High-Value'])
+    )
+    print(f"Weighted Retention Cost (segment-based): Rs {weighted_retention_cost:,}")
 
     impact = calculate_business_impact(
         y_test,
-        y_pred_optimized,
+        best['y_pred'],
         customer_ltv_avg=avg_ltv,
         retention_cost=weighted_retention_cost,
         success_rate=OFFER_SUCCESS_RATE
@@ -214,10 +214,10 @@ def main():
         'threshold': threshold_results['optimal_threshold'],
         'retention_offers': retention_offers,
         'metrics': {
-            'accuracy': opt_accuracy,
+            'accuracy': best['accuracy'],
             'auc_roc': best['auc_roc'],
-            'recall': opt_recall,
-            'precision': opt_precision
+            'recall': best['recall'],
+            'precision': best['precision']
         },
         'business_impact': impact
     }
@@ -232,10 +232,10 @@ def main():
     print("\n" + "="*70)
     print("TRAINING COMPLETE!")
     print("="*70)
-    print(f"\nModel Performance (at Optimized Threshold {threshold_results['optimal_threshold']:.2f}):")
-    print(f"   Accuracy: {opt_accuracy:.2%}")
+    print(f"\nModel Performance:")
+    print(f"   Accuracy: {best['accuracy']:.2%}")
     print(f"   AUC-ROC:  {best['auc_roc']:.4f}")
-    print(f"   Recall:   {opt_recall:.2%}")
+    print(f"   Recall:   {best['recall']:.2%}")
 
     print(f"\nBusiness Impact:")
     print(f"   Annual Savings: Rs {impact['net_savings']:,.0f}")
