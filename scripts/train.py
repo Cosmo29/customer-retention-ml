@@ -191,9 +191,16 @@ def main():
     )
     print(f"Weighted Retention Cost (segment-based): Rs {weighted_retention_cost:,}")
 
+    y_pred_optimized = (best['y_pred_proba'] >= threshold_results['optimal_threshold']).astype(int)
+    from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score
+    opt_accuracy = accuracy_score(y_test, y_pred_optimized)
+    opt_precision = precision_score(y_test, y_pred_optimized)
+    opt_recall = recall_score(y_test, y_pred_optimized)
+    opt_f1 = f1_score(y_test, y_pred_optimized)
+
     impact = calculate_business_impact(
         y_test,
-        best['y_pred'],
+        y_pred_optimized,
         customer_ltv_avg=avg_ltv,
         retention_cost=weighted_retention_cost,
         success_rate=OFFER_SUCCESS_RATE
@@ -214,10 +221,11 @@ def main():
         'threshold': threshold_results['optimal_threshold'],
         'retention_offers': retention_offers,
         'metrics': {
-            'accuracy': best['accuracy'],
+            'accuracy': opt_accuracy,
             'auc_roc': best['auc_roc'],
-            'recall': best['recall'],
-            'precision': best['precision']
+            'recall': opt_recall,
+            'precision': opt_precision,
+            'f1': opt_f1
         },
         'business_impact': impact
     }
@@ -232,10 +240,10 @@ def main():
     print("\n" + "="*70)
     print("TRAINING COMPLETE!")
     print("="*70)
-    print(f"\nModel Performance:")
-    print(f"   Accuracy: {best['accuracy']:.2%}")
+    print(f"\nModel Performance (at Optimized Threshold {threshold_results['optimal_threshold']:.2f}):")
+    print(f"   Accuracy: {opt_accuracy:.2%}")
     print(f"   AUC-ROC:  {best['auc_roc']:.4f}")
-    print(f"   Recall:   {best['recall']:.2%}")
+    print(f"   Recall:   {opt_recall:.2%}")
 
     print(f"\nBusiness Impact:")
     print(f"   Annual Savings: Rs {impact['net_savings']:,.0f}")

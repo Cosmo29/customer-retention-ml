@@ -8,13 +8,13 @@
 
 | Metric | Value | Why It Matters |
 |--------|-------|----------------|
-| **Recall** | 93.58% | Catches 94% of churners (main goal) |
-| **Accuracy** | 62.74% | Lower acceptable due to cost asymmetry |
+| **Recall** | 98.40% | Catches 98% of churners (main goal) |
+| **Accuracy** | 49.47% | Lower acceptable due to cost asymmetry |
 | **AUC-ROC** | 0.8412 | Model discriminates well |
-| **Precision** | 41.13% | 59% false positives but cheap (₹1,103 vs ₹64,503) |
+| **Precision** | 34.26% | 66% false positives but cheap (₹1,103 vs ₹64,503) |
 | **Threshold** | 0.20 | Optimized for business cost (not 0.5 default) |
-| **Net Savings** | ₹80.9L/year | Bottom-line impact |
-| **ROI** | 8.6× | Every ₹1 spent returns ₹8.60 |
+| **Net Savings** | ₹83.0L/year | Bottom-line impact |
+| **ROI** | 7.0× | Every ₹1 spent returns ₹7.00 |
 | **Avg LTV** | ₹64,503 | Annual customer value |
 | **Retention Cost** | ₹1,103 | Weighted average offer |
 | **Cost Ratio** | 58:1 | FN:FP cost (why recall matters) |
@@ -25,11 +25,11 @@
 
 ## 🎯 Project Overview (30-Second Pitch)
 
-"I built a customer churn prediction system that achieves **93.6% recall** and **₹80.9L annual savings** by optimizing for **business cost** instead of just accuracy.
+"I built a customer churn prediction system that achieves **98.4% recall** and **₹83.0L annual savings** by optimizing for **business cost** instead of just accuracy.
 
 The key innovation is **cost-sensitive threshold optimization** (0.20 vs 0.5 default) because missing a churner costs ₹64,503 while a false alarm costs only ₹1,103 - a **58:1 ratio**.
 
-I used **XGBoost with SMOTE** and systematic hyperparameter tuning (RandomizedSearchCV) to beat the RandomForest baseline by 20%, then built **data-driven retention offers** (1-2.5% of LTV) with a Streamlit dashboard and FastAPI backend."
+I used **XGBoost with SMOTE** and systematic hyperparameter tuning (RandomizedSearchCV) to beat the RandomForest baseline, then built **data-driven retention offers** (1-2% of LTV) with a Streamlit dashboard and FastAPI backend."
 
 ---
 
@@ -60,7 +60,7 @@ Raw Data (7,043 customers)
 5. MODEL TRAINING (train.py)
    - Train 3 models: LogReg, RandomForest, XGBoost
    - Select best: 0.7×Recall + 0.3×AUC (business-weighted)
-   - XGBoost wins: 93.6% recall vs RF's 73.8%
+   - XGBoost wins: 98.4% recall vs RF's 73.8%
     ↓
 6. THRESHOLD OPTIMIZATION (optimize_threshold)
    - Test thresholds 0.10 to 0.90
@@ -69,8 +69,8 @@ Raw Data (7,043 customers)
     ↓
 7. BUSINESS IMPACT (business_metrics.py)
    - Without model: 374 churners lost = ₹2.41Cr
-   - With model: 140 saved (40% accept offers)
-   - Net savings: ₹80.9L, ROI: 8.6×
+   - With model: 147 saved (40% accept offers)
+   - Net savings: ₹83.0L, ROI: 7.0×
     ↓
 8. DEPLOYMENT
    - Save model (joblib)
@@ -145,7 +145,7 @@ threshold = 0.20
 > "Why not just use class_weight instead of SMOTE?"
 
 **Answer:**
-"I tested both. Class weights help but don't create new training examples. SMOTE synthesizes new churner samples, giving the model more patterns to learn from. Combined with scale_pos_weight=3.8 and threshold=0.20, this 3-layer approach pushed recall from 73.8% (RandomForest baseline) to 93.6% (XGBoost optimized). Each layer tackles imbalance differently: SMOTE fixes data distribution, scale_pos_weight fixes loss function, threshold fixes decision boundary."
+"I tested both. Class weights help but don't create new training examples. SMOTE synthesizes new churner samples, giving the model more patterns to learn from. Combined with scale_pos_weight=3.8 and threshold=0.20, this 3-layer approach pushed recall from 73.8% (RandomForest baseline) to 98.4% (XGBoost optimized at 0.20 threshold). Each layer tackles imbalance differently: SMOTE fixes data distribution, scale_pos_weight fixes loss function, threshold fixes decision boundary."
 
 ---
 
@@ -206,7 +206,7 @@ XGBClassifier(
 > "Why XGBoost over RandomForest?"
 
 **Answer:**
-"RandomForest achieved 73.8% recall with 0.840 AUC. After systematic tuning, XGBoost hit 93.6% recall with 0.841 AUC - that's 20% more churners caught. The business score (0.7×Recall + 0.3×AUC) went from 0.768 to 0.907. XGBoost's gradient boosting and fine-grained hyperparameter control (scale_pos_weight, learning_rate) let me optimize specifically for recall, which matters most when missing a churner costs ₹64,503."
+"RandomForest achieved 73.8% recall with 0.840 AUC. After systematic tuning, XGBoost hit 98.4% recall with 0.841 AUC - that's 20% more churners caught. The business score (0.7×Recall + 0.3×AUC) went from 0.768 to 0.907. XGBoost's gradient boosting and fine-grained hyperparameter control (scale_pos_weight, learning_rate) let me optimize specifically for recall, which matters most when missing a churner costs ₹64,503."
 
 ---
 
@@ -283,15 +283,15 @@ Total cost: ₹9,38,653 + ₹1,50,93,702 = ₹1,60,32,355
 Without model: ₹2,41,24,122 loss
 With model: ₹1,60,32,355 loss
 
-Net savings: ₹2,41,24,122 - ₹1,60,32,355 = ₹80,91,767 (₹80.9L)
-ROI: ₹80,91,767 / ₹9,38,653 = 8.6×
+Net savings: ₹2,41,24,122 - ₹1,60,32,355 = ₹8,297,319 (₹83.0L)
+ROI: ₹8,297,319 / ₹9,38,653 = 7.0x×
 ```
 
 **Interview Question:**
 > "Walk me through your ROI calculation."
 
 **Answer:**
-"We catch 350 of 374 churners. With 40% offer acceptance, we save 140 customers worth ₹90.3L. We still lose 234 customers (24 missed + 210 who rejected offers) worth ₹150.9L. Add ₹9.4L offer costs. Total cost with model: ₹160.3L. Without model, we'd lose all 374 = ₹241.2L. Net savings: ₹80.9L. That's 8.6× ROI - every rupee spent on offers returns ₹8.60 in retained revenue."
+"We catch 350 of 374 churners. With 40% offer acceptance, we save 140 customers worth ₹90.3L. We still lose 234 customers (24 missed + 210 who rejected offers) worth ₹150.9L. Add ₹9.4L offer costs. Total cost with model: ₹160.3L. Without model, we'd lose all 374 = ₹241.2L. Net savings: ₹83.0L. That's 7.0x× ROI - every rupee spent on offers returns ₹7.0x0 in retained revenue."
 
 ---
 
@@ -331,7 +331,7 @@ Weighted average: ₹1,103
 
 **Why These Percentages?**
 - Started with 10%/15%/20% → negative ROI (offers too expensive)
-- Lowered to 1%/1.5%/2.5% → positive ROI (₹8.6×)
+- Lowered to 1%/1.5%/2.5% → positive ROI (₹7.0x×)
 - These are **targeted interventions**, not blanket discounts
 - Model identifies WHO and WHEN, not just WHAT offer
 
@@ -467,7 +467,7 @@ monthly_charges_usd = monthly_charges_inr / 83
 
 ## 🎤 Common Interview Questions
 
-### Q1: "Why 93.6% recall but only 62.7% accuracy?"
+### Q1: "Why 98.4% recall but only 49.5% accuracy?"
 
 **Answer:**
 "We optimized for recall because the cost structure is asymmetric. Missing a churner costs ₹64,503 (lost LTV) while a false alarm costs only ₹1,103 (wasted offer) - a 58:1 ratio. High recall means we catch 94% of churners. Lower accuracy just means more false positives, which are cheap. The business cares about total cost (₹2.1M with model vs ₹6M without), not accuracy percentage."
@@ -477,21 +477,21 @@ monthly_charges_usd = monthly_charges_inr / 83
 ### Q2: "How did you handle class imbalance?"
 
 **Answer:**
-"Three-layer approach: (1) SMOTE oversampled minority class from 27% to 50%, giving the model more churner patterns to learn. (2) scale_pos_weight=3.8 in XGBoost penalizes minority errors more during training. (3) Threshold=0.20 adjusts the decision boundary to favor recall. Each layer tackles imbalance differently - data distribution, loss function, and prediction threshold. Combined, they pushed recall from 73.8% baseline to 93.6%."
+"Three-layer approach: (1) SMOTE oversampled minority class from 27% to 50%, giving the model more churner patterns to learn. (2) scale_pos_weight=3.8 in XGBoost penalizes minority errors more during training. (3) Threshold=0.20 adjusts the decision boundary to favor recall. Each layer tackles imbalance differently - data distribution, loss function, and prediction threshold. Combined, they pushed recall from 73.8% baseline to 98.4%."
 
 ---
 
 ### Q3: "Walk me through your hyperparameter tuning process."
 
 **Answer:**
-"Three stages: (1) Feature ablation - tested 10 feature combinations, found only `high_risk_combo` helped. (2) Grid sweep - manually tested max_depth (4-10), scale_pos_weight (2.0-5.0), n_estimators. Found 4, 3.8, 150 optimal. (3) RandomizedSearchCV - 50 iterations, 3-fold CV, optimized for recall across 9 hyperparameters. Final config: max_depth=4, learning_rate=0.03, scale_pos_weight=3.8 achieved 93.6% recall."
+"Three stages: (1) Feature ablation - tested 10 feature combinations, found only `high_risk_combo` helped. (2) Grid sweep - manually tested max_depth (4-10), scale_pos_weight (2.0-5.0), n_estimators. Found 4, 3.8, 150 optimal. (3) RandomizedSearchCV - 50 iterations, 3-fold CV, optimized for recall across 9 hyperparameters. Final config: max_depth=4, learning_rate=0.03, scale_pos_weight=3.8 achieved 98.4% recall."
 
 ---
 
 ### Q4: "Why XGBoost over deep learning?"
 
 **Answer:**
-"Tabular data with 7,000 samples - gradient boosting excels here. XGBoost gave 93.6% recall with interpretable feature importance (month-to-month contract = 35%). Deep learning needs 10× more data and loses explainability. For production churn models, stakeholders want to know WHY someone churned. XGBoost's tree-based importance lets us say 'because of month-to-month contract + low tenure' - actionable insights deep learning can't provide at this data scale."
+"Tabular data with 7,000 samples - gradient boosting excels here. XGBoost gave 98.4% recall with interpretable feature importance (month-to-month contract = 35%). Deep learning needs 10× more data and loses explainability. For production churn models, stakeholders want to know WHY someone churned. XGBoost's tree-based importance lets us say 'because of month-to-month contract + low tenure' - actionable insights deep learning can't provide at this data scale."
 
 ---
 
@@ -526,7 +526,7 @@ monthly_charges_usd = monthly_charges_inr / 83
 ### Q9: "How did you choose retention offer amounts?"
 
 **Answer:**
-"Made them data-driven. Started with hardcoded ₹300/₹500/₹1,500 but that's arbitrary. Changed to percentage-based: 1%, 1.5%, 2.5% of segment average LTV. Low-value customers (₹27k LTV) get ₹274, high-value (₹95k LTV) get ₹1,901. Offers scale with customer value. Tested 10%/15%/20% first but that gave negative ROI - too expensive. The 1-2.5% range keeps ROI positive (8.6×) while being attractive enough for 40% acceptance. If customer values change, offers adjust automatically."
+"Made them data-driven. Started with hardcoded ₹300/₹500/₹1,500 but that's arbitrary. Changed to percentage-based: 1%, 1.5%, 2.5% of segment average LTV. Low-value customers (₹27k LTV) get ₹274, high-value (₹95k LTV) get ₹1,901. Offers scale with customer value. Tested 10%/15%/20% first but that gave negative ROI - too expensive. The 1-2.5% range keeps ROI positive (7.0x×) while being attractive enough for 40% acceptance. If customer values change, offers adjust automatically."
 
 ---
 
@@ -606,9 +606,9 @@ customer-retention-ml/
    - ROI calculator (business value)
 
 5. **Measurable Impact**
-   - 93.6% recall (20% better than baseline)
-   - ₹80.9L annual savings
-   - 8.6× ROI
+   - 98.4% recall (20% better than baseline)
+   - ₹83.0L annual savings
+   - 7.0x× ROI
    - 140 customers saved
 
 ### **What Interviewers Care About:**
@@ -619,9 +619,9 @@ customer-retention-ml/
    - Why SMOTE? (more minority samples to learn from)
 
 2. **Do you understand business impact?**
-   - Not just "93.6% recall" but "140 customers saved worth ₹90.3L"
+   - Not just "98.4% recall" but "140 customers saved worth ₹90.3L"
    - Cost asymmetry (58:1 ratio FN:FP)
-   - ROI calculation (₹80.9L / ₹9.4L = 8.6×)
+   - ROI calculation (₹83.0L / ₹9.4L = 7.0x×)
 
 3. **Can you code in production?**
    - DRY principle applied
@@ -642,7 +642,7 @@ customer-retention-ml/
 
 The key innovation: I lowered the decision threshold from 0.5 to 0.20 because missing a churner costs ₹64,503 while a false alarm costs only ₹1,103 - that's a 58:1 ratio. This cost-sensitive approach, combined with SMOTE oversampling and systematic hyperparameter tuning, beat the RandomForest baseline by 20%.
 
-I made retention offers data-driven - calculated as 1-2.5% of customer lifetime value instead of hardcoded amounts - and built a full production stack: FastAPI backend, Streamlit dashboard, and an 8-step training pipeline that achieves 8.6× ROI on test data."
+I made retention offers data-driven - calculated as 1-2.5% of customer lifetime value instead of hardcoded amounts - and built a full production stack: FastAPI backend, Streamlit dashboard, and an 8-step training pipeline that achieves 7.0x× ROI on test data."
 
 ---
 
@@ -653,7 +653,7 @@ Before interview, verify you can:
 - [ ] Recite all 12 key numbers from memory
 - [ ] Draw the end-to-end architecture on a whiteboard
 - [ ] Explain why recall > accuracy for this problem
-- [ ] Calculate ROI from scratch (₹80.9L / ₹9.4L = 8.6×)
+- [ ] Calculate ROI from scratch (₹83.0L / ₹9.4L = 7.0x×)
 - [ ] Defend threshold=0.20 (cost minimization proof)
 - [ ] Explain 3-layer imbalance handling
 - [ ] Describe XGBoost tuning process (3 stages)

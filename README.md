@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10+-blue)
 ![ML](https://img.shields.io/badge/ML-XGBoost-orange)
 ![AUC](https://img.shields.io/badge/AUC--ROC-0.84-brightgreen)
-![Recall](https://img.shields.io/badge/Recall-93.6%25-success)
+![Recall](https://img.shields.io/badge/Recall-98.4%25-success)
 
 ---
 
@@ -20,7 +20,7 @@ Machine learning system for predicting customer churn with a **business-first ap
 ## Key Features
 
 - **💰 Business-Optimized:** Cost-sensitive threshold (0.20 vs 0.5 default) prioritizes catching churners
-- **📊 Solid Performance:** 62.7% accuracy, 0.84 AUC-ROC, 93.6% recall
+- **📊 Solid Performance:** 49.5% accuracy, 0.841 AUC-ROC, 98.4% recall at optimized threshold (62.7% accuracy & 93.6% recall at baseline)
 - **⚖️ Balanced Learning:** SMOTE oversampling handles 73-27 class imbalance
 - **🎯 Customer Segmentation:** High/medium/low value tiering with targeted strategies
 - **💵 ROI Calculator:** Real-time expected value and retention cost analysis
@@ -75,9 +75,9 @@ python scripts/train.py
 
 # Expected output:
 # ✓ Best Model: XGBoost
-# ✓ Accuracy: 62.7%
+# ✓ Accuracy: 49.5% (at optimal threshold)
 # ✓ AUC-ROC: 0.84
-# ✓ Recall: 93.6%
+# ✓ Recall: 98.4% (at optimal threshold)
 # ✓ Optimal Threshold: 0.20
 # ✓ Saved: artifacts/churn_model.joblib
 ```
@@ -216,15 +216,15 @@ graph TB
 
 **Key Innovation:** Cost-sensitive threshold (0.20) minimizes business loss, not just maximizes accuracy.
 
-### Performance Metrics (Test Set — 1,409 customers)
+### Performance Metrics (Optimized Threshold @ 0.20)
 
 | Metric | Value |
 |--------|-------|
-| **Accuracy** | 62.7% |
-| **Precision** | 41.1% |
-| **Recall** | 93.6% |
-| **F1-Score** | 57.1% |
-| **AUC-ROC** | 0.84 |
+| **Accuracy** | 49.5% |
+| **Precision** | 34.3% |
+| **Recall** | 98.4% |
+| **F1-Score** | 50.8% |
+| **AUC-ROC** | 0.841 |
 | **Optimal Threshold** | 0.20 (vs 0.5 default) |
 | **Test Set Size** | 1,409 customers |
 
@@ -311,13 +311,13 @@ These are the **actual validated results** from the 20% held-out test set:
 ```
 Test customers: 1,409
 Actual churners: 374
-Predicted churners: 851
-Customers retained (at 40% offer acceptance): 140
+Predicted churners: 1,074
+Customers retained (at 40% offer acceptance): 147
 ```
 
 - **Without Model (Do Nothing):** Lost 374 customers, resulting in a **Rs 2.41 Crore revenue loss**.
-- **With Model (XGBoost @ 0.20 threshold):** Offers sent to 851 customers, saving 140 of them. Resulted in a **net savings of Rs 80.9 Lakhs (Rs 8,091,767)**.
-- **ROI:** **8.6x** (Net savings / Rs 938,653 offer costs).
+- **With Model (XGBoost @ 0.20 threshold):** Offers sent to 1,074 customers, saving 147 of them. Resulted in a **net savings of Rs 83.0 Lakhs (Rs 8,297,319)**.
+- **ROI:** **7.0x** (Net savings / Rs 1,184,622 offer costs).
 
 ---
 
@@ -334,18 +334,18 @@ Offer acceptance: 40%
 Without model:
   13,500 churners × Rs 64,503 = Rs 87.08 Crore lost
 
-With model (93.6% recall):
-  Predicted churners: ~30,200
-  True churners caught: ~12,636
-  Retention offers sent: 30,200 × Rs 1,103 = Rs 3.33 Crore
-  Customers saved: 12,636 × 40% = 5,054
-  Revenue saved: 5,054 × Rs 64,503 = Rs 32.60 Crore
+With model (98.4% recall):
+  Predicted churners: ~38,100
+  True churners caught: ~13,284
+  Retention offers sent: 38,100 × Rs 1,103 = Rs 4.20 Crore
+  Customers saved: 13,284 × 40% = 5,313
+  Revenue saved: 5,313 × Rs 64,503 = Rs 34.27 Crore
 
-Net benefit (savings): Rs 29.27 Crore/year
-ROI: ~8.8x
+Net benefit (savings): Rs 30.07 Crore/year
+ROI: ~7.2x
 ```
 
-*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,091,767 savings at 8.6x ROI.*
+*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,297,319 savings at 7.0x ROI.*
 
 ---
 
