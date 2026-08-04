@@ -353,11 +353,11 @@ ROI: ~8.8x
 
 | Segment | Monthly Charges | Retention Cost | Strategy |
 |---------|----------------|----------------|----------|
-| **High-Value** | >$80 (Rs 6,640+) | Rs 1,500 | Premium upgrade, dedicated manager |
-| **Medium-Value** | $50-$80 (Rs 4,150-Rs 6,640) | Rs 500 | Contract conversion, service bundle |
-| **Low-Value** | <$50 (Rs 4,150) | Rs 300 | Basic discount, self-service |
+| **High-Value** | >$80 (Rs 6,640+) | Rs 1,901 (2% of avg LTV) | Premium upgrade, dedicated manager |
+| **Medium-Value** | $50-$80 (Rs 4,150-Rs 6,640) | Rs 996 (1.5% of avg LTV) | Contract conversion, service bundle |
+| **Low-Value** | <$50 (under Rs 4,150) | Rs 274 (1% of avg LTV) | Basic discount, self-service |
 
-**Smart routing:** Only send expensive offers to high-value customers with positive ROI.
+**Smart routing:** Only send offers to customers with positive ROI.
 
 ---
 
@@ -422,20 +422,24 @@ Interactive docs available at `http://localhost:8000/docs` when server is runnin
 
 ## Configuration
 
-Edit `backend/core/data_loader.py` to customize:
+Edit `backend/config.py` to customize:
 
 ```python
-# Business parameters
-CUSTOMER_LTV_MULTIPLIER = 12  # Annual LTV
-USD_TO_INR = 83               # Currency multiplier
-RETENTION_COST_LOW = 300
-RETENTION_COST_MEDIUM = 500
-RETENTION_COST_HIGH = 1500
+# Business constants
+CUSTOMER_LTV_MONTHS = 12
+USD_TO_INR = 83
+
+# Retention offer percentages of segment avg LTV
+RETENTION_PCT_LOW = 0.01      # Low-value: 1% of avg LTV
+RETENTION_PCT_MID = 0.015     # Mid-value: 1.5% of avg LTV
+RETENTION_PCT_HIGH = 0.02     # High-value: 2% of avg LTV
+
+# Historical acceptance rate from pilot program
 OFFER_SUCCESS_RATE = 0.40
 
-# Cost-sensitive learning
-FN_COST = 18000  # Missed churner
-FP_COST = 500    # Wasted offer
+# Customer segmentation thresholds (monthly charges in USD)
+SEGMENT_BINS = [0, 50, 80, 200]
+SEGMENT_LABELS = ['Low-Value', 'Medium-Value', 'High-Value']
 ```
 
 ---
