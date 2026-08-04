@@ -488,6 +488,19 @@ python scripts/train.py
 
 ---
 
+## Production Software Engineering Refactoring
+
+The codebase was refactored to align with production software engineering principles, eliminating boilerplate and introducing clean, human-like structure:
+
+- **⚙️ Configuration Management:** Created [backend/config.py](file:///c:/Users/Vikya/Downloads/project/ml-projects/ml-projects/customer-retention-ml/customer-retention-ml/backend/config.py) to centralize business indicators (LTV duration, currency conversion ratios, segment-specific retention budgets, success rates) and ML settings. This completely removed all magic numbers (e.g. `12`, `83`, `300`, `500`, `1500`, `0.40`).
+- **♻️ DRY (Don't Repeat Yourself) Feature Engineering:** Removed duplicate feature engineering code blocks in `app.py` and `api.py`. They now import and route inputs directly through the single source of truth: `engineer_features()` in `data_loader.py`.
+- **🏷️ Type Hinting & Clean Documentation:** Implemented strong PEP 484 **type hints** across all core module interfaces. Replaced AI boilerplate with natural, human-written docstrings.
+- **💵 Correct Currency Scaling:**
+  - **LTV Calculation Correction:** Fixed an LTV currency scale mismatch inside `business_metrics.py`. Expected LTV now correctly converts USD charges to INR: `ltv = monthly_charges * USD_TO_INR * CUSTOMER_LTV_MONTHS`.
+  - **Streamlit Currency Conversion Fix:** The Streamlit dashboard accepts user inputs in INR (₹) but was passing them directly to the ML model (which expects USD). We introduced an INR-to-USD division step inside `app.py` before model execution and strategy evaluation.
+
+---
+
 ## Contributing
 
 Contributions welcome! Areas of interest:
