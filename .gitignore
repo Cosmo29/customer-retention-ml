@@ -9,6 +9,7 @@ __pycache__/
 *.so
 .Python
 venv/
+.venv/
 env/
 ENV/
 
@@ -40,3 +41,7 @@ PROJECT_COMPLETE.md
 README_VERIFICATION.md
 PROJECT_STATUS.md
 test_projects.py
+
+# CatBoost training logs
+catboost_info/
+mlruns/

@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "explore-data": {
+      "commit": "ac1fedc80c3113d3e2dee55b7c5a17ff887d0c25",
+      "computedHash": "d70b247b5675b4bcd7f3c2921f0d4b230f967288ad7c4e66fe553ea682a8ab2f",
+      "skillPath": "data/skills/explore-data/SKILL.md",
+      "source": "anthropics/knowledge-work-plugins",
+      "sourceType": "github"
+    },
+    "find-skills": {
+      "commit": "fc1cc73bceaeba2ffa1d1d8f8a0096663f504c6b",
+      "computedHash": "7bc223e2aafbdbf6e50ea243ba6ef67fe432bb069ab439fea0390795dac0bf7f",
+      "skillPath": "skills/find-skills/SKILL.md",
+      "source": "vercel-labs/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
