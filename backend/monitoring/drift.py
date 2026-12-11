@@ -1,4 +1,4 @@
-"""Data, prediction, and delayed ground-truth drift monitoring against training reference profile."""
+"""Data, prediction, and delayed ground-truth drift monitoring against training reference profile (USD)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,24 @@ from scipy.stats import ks_2samp
 from sklearn.metrics import brier_score_loss, f1_score, precision_score, recall_score, roc_auc_score
 
 try:
-    from backend.config import CONTACT_COST_INR, OFFER_SUCCESS_RATE, SEGMENT_BINS, SEGMENT_LABELS
+    from backend.config import (
+        CONTACT_COST_USD,
+        PROACTIVE_OFFER_SUCCESS_RATE,
+        REACTIVE_CONTACT_COST_USD,
+        REACTIVE_OFFER_SUCCESS_RATE,
+        SEGMENT_BINS,
+        SEGMENT_LABELS,
+    )
     from backend.utils.business_metrics import calculate_business_impact
 except ImportError:  # When backend/ is directly on sys.path
-    from config import CONTACT_COST_INR, OFFER_SUCCESS_RATE, SEGMENT_BINS, SEGMENT_LABELS
+    from config import (
+        CONTACT_COST_USD,
+        PROACTIVE_OFFER_SUCCESS_RATE,
+        REACTIVE_CONTACT_COST_USD,
+        REACTIVE_OFFER_SUCCESS_RATE,
+        SEGMENT_BINS,
+        SEGMENT_LABELS,
+    )
     from utils.business_metrics import calculate_business_impact
 
 PSI_WARN_THRESHOLD = 0.10
@@ -37,6 +51,13 @@ def _worst_status(statuses: list[str]) -> str:
     if "WARN" in statuses:
         return "WARN"
     return "OK"
+
+
+def _resolve_mode_params(mode: str) -> tuple[str, float, float]:
+    norm_mode = str(mode).strip().lower()
+    if norm_mode == "reactive":
+        return "reactive", float(REACTIVE_CONTACT_COST_USD), float(REACTIVE_OFFER_SUCCESS_RATE)
+    return "proactive", float(CONTACT_COST_USD), float(PROACTIVE_OFFER_SUCCESS_RATE)
 
 
 def _compute_psi_from_proportions(ref_props: np.ndarray, curr_props: np.ndarray) -> float:
@@ -94,8 +115,8 @@ def _parse_payloads(records: list[dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame(payloads)
 
 
-def _segment_from_ltv_or_payload(payload_df: pd.DataFrame, n_rows: int) -> pd.Series:
-    """Derive customer_segment from payload MonthlyRevenue for delayed ROI evaluation."""
+def _segment_from_payload(payload_df: pd.DataFrame, n_rows: int) -> pd.Series:
+    """Derive customer_segment from payload MonthlyRevenue for delayed USD ROI evaluation."""
     if "MonthlyRevenue" not in payload_df.columns:
         return pd.Series(["Medium-Value"] * n_rows, dtype="object")
     rev = pd.to_numeric(payload_df["MonthlyRevenue"], errors="coerce")
@@ -106,25 +127,36 @@ def compute_drift_report(
     records: list[dict[str, Any]],
     reference_profile: dict[str, Any],
     min_samples: int = 20,
+    mode: str = "proactive",
 ) -> dict[str, Any]:
-    """Compare logged inference records against training reference profile for data/prediction drift."""
-    sample_count = len(records)
+    """Compare mode-filtered inference records against the training baseline for drift & realized USD ROI."""
+    norm_mode, contact_cost_usd, success_rate = _resolve_mode_params(mode)
+    if any("mode" in rec for rec in records):
+        filtered_records = [rec for rec in records if str(rec.get("mode", norm_mode)).strip().lower() == norm_mode]
+    else:
+        filtered_records = list(records)
+
+    sample_count = len(filtered_records)
     if sample_count < min_samples:
         return {
+            "mode": norm_mode,
             "status": "INSUFFICIENT_DATA",
             "overall_status": "INSUFFICIENT_DATA",
             "sample_count": sample_count,
             "min_samples": min_samples,
-            "message": f"At least {min_samples} logged predictions are required for drift detection (currently {sample_count}).",
+            "message": (
+                f"At least {min_samples} '{norm_mode}' predictions are required for drift detection "
+                f"(currently {sample_count})."
+            ),
             "prediction_drift": None,
             "numeric_drift": [],
             "categorical_drift": [],
             "delayed_outcomes": None,
         }
 
-    payload_df = _parse_payloads(records)
-    probs = np.asarray([float(r["churn_prob"]) for r in records], dtype=float)
-    flagged_rate = float(np.mean([int(r.get("will_churn", 0)) for r in records]))
+    payload_df = _parse_payloads(filtered_records)
+    probs = np.asarray([float(r["churn_prob"]) for r in filtered_records], dtype=float)
+    flagged_rate = float(np.mean([int(r.get("will_churn", 0)) for r in filtered_records]))
 
     # 1. Prediction drift
     ref_probs_info = reference_profile.get("train_probs", {})
@@ -232,10 +264,10 @@ def compute_drift_report(
     )
     overall_status = _worst_status(all_statuses)
 
-    # 4. Delayed ground-truth outcomes
+    # 4. Delayed ground-truth outcomes (mode-aware USD ROI)
     outcome_rows = [
         (idx, rec)
-        for idx, rec in enumerate(records)
+        for idx, rec in enumerate(filtered_records)
         if rec.get("actual_churn") is not None
     ]
     delayed_outcomes: dict[str, Any] | None = None
@@ -244,17 +276,17 @@ def compute_drift_report(
         actuals = np.asarray([int(r["actual_churn"]) for _, r in outcome_rows], dtype=int)
         preds = np.asarray([int(r.get("will_churn", 0)) for _, r in outcome_rows], dtype=int)
         out_probs = np.asarray([float(r["churn_prob"]) for _, r in outcome_rows], dtype=float)
-        out_ltv = np.asarray([float(r.get("ltv_inr", 0.0)) for _, r in outcome_rows], dtype=float)
+        out_ltv = np.asarray([float(r.get("ltv_usd", 0.0)) for _, r in outcome_rows], dtype=float)
         out_exp_roi = np.asarray([float(r.get("expected_roi", 0.0)) for _, r in outcome_rows], dtype=float)
 
-        segments_series = _segment_from_ltv_or_payload(payload_df.iloc[idxs], len(idxs))
+        segments_series = _segment_from_payload(payload_df.iloc[idxs], len(idxs))
         realized_impact = calculate_business_impact(
             y_true=actuals,
             y_pred=preds,
-            ltv=out_ltv,
+            ltv_usd=out_ltv,
             segments=segments_series,
-            contact_cost=CONTACT_COST_INR,
-            success_rate=OFFER_SUCCESS_RATE,
+            contact_cost=contact_cost_usd,
+            success_rate=success_rate,
         )
 
         sent_vals = [r.get("offer_sent") for _, r in outcome_rows if r.get("offer_sent") is not None]
@@ -272,7 +304,32 @@ def compute_drift_report(
             else None
         )
 
+        treated_actuals = [
+            int(r["actual_churn"])
+            for _, r in outcome_rows
+            if r.get("treatment_group") == "TREATMENT"
+        ]
+        control_actuals = [
+            int(r["actual_churn"])
+            for _, r in outcome_rows
+            if r.get("treatment_group") == "CONTROL_NO_OFFER"
+        ]
+        ab_causal_uplift: dict[str, Any] | None = None
+        if treated_actuals and control_actuals:
+            treated_ret_rate = float(1.0 - np.mean(treated_actuals))
+            control_ret_rate = float(1.0 - np.mean(control_actuals))
+            inc_lift = treated_ret_rate - control_ret_rate
+            ab_causal_uplift = {
+                "treated_count": int(len(treated_actuals)),
+                "control_count": int(len(control_actuals)),
+                "treated_retention_rate": treated_ret_rate,
+                "control_retention_rate": control_ret_rate,
+                "incremental_retention_lift": float(inc_lift),
+                "incremental_saves": float(inc_lift * len(treated_actuals)),
+            }
+
         delayed_outcomes = {
+            "mode": norm_mode,
             "outcomes_count": int(len(actuals)),
             "realized_churn_rate": float(np.mean(actuals)),
             "predicted_flag_rate": float(np.mean(preds)),
@@ -287,12 +344,14 @@ def compute_drift_report(
                 float(offers_accepted_count / offers_sent_count) if offers_sent_count > 0 else None
             ),
             "avg_expected_roi": float(np.mean(out_exp_roi)),
-            "realized_net_profit_inr": float(realized_impact["expected_net_profit"]),
+            "realized_net_profit_usd": float(realized_impact["expected_net_profit_usd"]),
             "realized_roi": float(realized_impact["roi"]),
-            "realized_investment_inr": float(realized_impact["total_investment"]),
+            "realized_investment_usd": float(realized_impact["total_investment_usd"]),
+            "ab_causal_uplift": ab_causal_uplift,
         }
 
     return {
+        "mode": norm_mode,
         "status": overall_status,
         "overall_status": overall_status,
         "sample_count": sample_count,

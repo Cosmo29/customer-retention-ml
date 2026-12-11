@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import time
+import warnings
+import weakref
 from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 import shap
-from sklearn.base import BaseEstimator, TransformerMixin, clone
+from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin, clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier  # noqa: F401 - preloads OpenMP runtime DLLs on Windows
@@ -24,35 +26,38 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import StratifiedKFold
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler, TargetEncoder
 from xgboost import XGBClassifier
 from catboost import CatBoostClassifier
 from lightgbm import LGBMClassifier
 
 try:
     from backend.config import (
-        CONTACT_COST_INR,
+        CONTACT_COST_USD,
         DRIFT_N_BINS,
         ID_TARGET_AND_DERIVED_COLUMNS,
         OFFER_SUCCESS_RATE,
         RANDOM_STATE,
         RETENTION_LEAKAGE_COLUMNS,
         SERVICE_AREA_TOP_N,
+        TARGET_ENCODER_CV_SPLITS,
     )
     from backend.utils.business_metrics import optimize_threshold
 except ImportError:  # When backend/ is directly on sys.path
     from config import (
-        CONTACT_COST_INR,
+        CONTACT_COST_USD,
         DRIFT_N_BINS,
         ID_TARGET_AND_DERIVED_COLUMNS,
         OFFER_SUCCESS_RATE,
         RANDOM_STATE,
         RETENTION_LEAKAGE_COLUMNS,
         SERVICE_AREA_TOP_N,
+        TARGET_ENCODER_CV_SPLITS,
     )
     from utils.business_metrics import optimize_threshold
 
 CATEGORICAL_DTYPES = ["object", "string", "str", "category"]
+_EXPLAINER_CACHE: dict[tuple[int, str], Any] = {}
 
 
 class ServiceAreaEncoder(BaseEstimator, TransformerMixin):
@@ -123,6 +128,169 @@ class ServiceAreaEncoder(BaseEstimator, TransformerMixin):
         return np.asarray(["ServiceArea_freq", "ServiceArea_missing", *ohe_names], dtype=object)
 
 
+class ServiceAreaTargetEncoder(BaseEstimator, TransformerMixin):
+    """Leakage-free in-fold OOF TargetEncoder for ServiceArea handling NaNs and unseen areas."""
+
+    def __init__(self, cv_splits: int = TARGET_ENCODER_CV_SPLITS, random_state: int = RANDOM_STATE) -> None:
+        self.cv_splits = cv_splits
+        self.random_state = random_state
+
+    @staticmethod
+    def _normalize_2d(X: Any) -> np.ndarray:
+        arr = np.asarray(X, dtype=object)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        s = pd.Series(arr[:, 0], dtype="object").fillna("Missing").astype(str).str.strip()
+        s = s.replace("", "Missing")
+        return s.to_numpy(dtype=object).reshape(-1, 1)
+
+    def _build_encoder(self, y_arr: np.ndarray) -> TargetEncoder:
+        _, counts = np.unique(y_arr, return_counts=True)
+        min_class = int(counts.min()) if len(counts) > 0 else 2
+        n_splits = max(2, min(int(self.cv_splits), min_class))
+        cv_gen = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.random_state)
+        return TargetEncoder(categories="auto", target_type="binary", smooth="auto", cv=cv_gen)
+
+    def fit(self, X: Any, y: Any = None) -> "ServiceAreaTargetEncoder":
+        if y is None:
+            raise ValueError("ServiceAreaTargetEncoder requires target 'y' during fit.")
+        y_arr = np.asarray(y, dtype=int)
+        X_clean = self._normalize_2d(X)
+        self.encoder_ = self._build_encoder(y_arr)
+        self.encoder_.fit(X_clean, y_arr)
+        self.n_features_in_ = 1
+        return self
+
+    def fit_transform(self, X: Any, y: Any = None) -> np.ndarray:
+        if y is None:
+            raise ValueError("ServiceAreaTargetEncoder requires target 'y' during fit_transform.")
+        y_arr = np.asarray(y, dtype=int)
+        X_clean = self._normalize_2d(X)
+        self.encoder_ = self._build_encoder(y_arr)
+        self.n_features_in_ = 1
+        return self.encoder_.fit_transform(X_clean, y_arr)
+
+    def transform(self, X: Any) -> np.ndarray:
+        X_clean = self._normalize_2d(X)
+        return self.encoder_.transform(X_clean)
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        return np.asarray(["ServiceArea_target_enc"], dtype=object)
+
+
+class BlendedGBDTClassifier(ClassifierMixin, BaseEstimator):
+    """Sklearn-compatible soft-voting blend of XGBoost, LightGBM, and CatBoost."""
+
+    def __init__(
+        self,
+        xgb_params: dict[str, Any] | None = None,
+        lgb_params: dict[str, Any] | None = None,
+        cat_params: dict[str, Any] | None = None,
+        weights: tuple[float, float, float] | list[float] = (1.0, 1.0, 1.0),
+        scale_pos_weight: float | None = None,
+        random_state: int = RANDOM_STATE,
+    ) -> None:
+        self.xgb_params = xgb_params
+        self.lgb_params = lgb_params
+        self.cat_params = cat_params
+        self.weights = weights
+        self.scale_pos_weight = scale_pos_weight
+        self.random_state = random_state
+
+    def fit(self, X: Any, y: Any) -> "BlendedGBDTClassifier":
+        y_arr = np.asarray(y, dtype=int)
+        spw = (
+            float((y_arr == 0).sum()) / float(max((y_arr == 1).sum(), 1))
+            if self.scale_pos_weight is None
+            else float(self.scale_pos_weight)
+        )
+
+        default_xgb = {
+            "n_estimators": 350,
+            "max_depth": 4,
+            "learning_rate": 0.05,
+            "subsample": 0.85,
+            "colsample_bytree": 0.85,
+            "min_child_weight": 5,
+            "reg_alpha": 0.5,
+            "reg_lambda": 2.0,
+        }
+        default_lgb = {
+            "n_estimators": 400,
+            "learning_rate": 0.04,
+            "num_leaves": 31,
+            "min_child_samples": 40,
+            "subsample": 0.85,
+            "subsample_freq": 1,
+            "colsample_bytree": 0.85,
+            "reg_alpha": 0.5,
+            "reg_lambda": 2.0,
+        }
+        default_cat = {
+            "iterations": 450,
+            "learning_rate": 0.05,
+            "depth": 6,
+            "l2_leaf_reg": 5.0,
+        }
+
+        xgb_cfg = {**default_xgb, **(self.xgb_params or {})}
+        lgb_cfg = {**default_lgb, **(self.lgb_params or {})}
+        cat_cfg = {**default_cat, **(self.cat_params or {})}
+
+        self.xgb_ = XGBClassifier(
+            **xgb_cfg,
+            scale_pos_weight=spw,
+            eval_metric="logloss",
+            random_state=self.random_state,
+            n_jobs=-1,
+        )
+        self.lgb_ = LGBMClassifier(
+            **lgb_cfg,
+            scale_pos_weight=spw,
+            random_state=self.random_state,
+            n_jobs=-1,
+            verbose=-1,
+        )
+        self.cat_ = CatBoostClassifier(
+            **cat_cfg,
+            scale_pos_weight=spw,
+            random_seed=self.random_state,
+            thread_count=-1,
+            verbose=0,
+        )
+
+        self.xgb_.fit(X, y_arr)
+        self.lgb_.fit(X, y_arr)
+        self.cat_.fit(X, y_arr)
+
+        self.estimators_ = [self.xgb_, self.lgb_, self.cat_]
+        w_arr = np.asarray(self.weights, dtype=float)
+        if w_arr.shape != (3,) or np.sum(w_arr) <= 0:
+            raise ValueError(f"weights must be 3 positive numbers, got {self.weights}.")
+        self.weights_ = w_arr / np.sum(w_arr)
+        self.classes_ = np.unique(y_arr)
+        self.n_features_in_ = int(np.asarray(X).shape[1])
+
+        norm_imps = []
+        for est in self.estimators_:
+            imp = np.asarray(est.feature_importances_, dtype=float)
+            total = float(imp.sum())
+            norm_imps.append(imp / total if total > 0 else imp)
+        self.feature_importances_ = np.average(norm_imps, axis=0, weights=self.weights_)
+        return self
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        probs = [est.predict_proba(X) for est in self.estimators_]
+        blended = np.zeros_like(probs[0], dtype=float)
+        for p, w in zip(probs, self.weights_):
+            blended += float(w) * p
+        return blended
+
+    def predict(self, X: Any) -> np.ndarray:
+        proba = self.predict_proba(X)
+        return self.classes_[np.argmax(proba, axis=1)]
+
+
 def prepare_feature_matrix(
     df: pd.DataFrame,
     include_retention_features: bool = False,
@@ -153,8 +321,10 @@ def build_preprocessor(
     X_sample: pd.DataFrame,
     service_area_top_n: int = SERVICE_AREA_TOP_N,
     scale_numeric: bool = True,
+    target_encoder_cv: int = TARGET_ENCODER_CV_SPLITS,
+    random_state: int = RANDOM_STATE,
 ) -> ColumnTransformer:
-    """Build leakage-free ColumnTransformer for Cell2Cell numeric, ServiceArea, and categorical features."""
+    """Build leakage-free ColumnTransformer with numeric imputer, ServiceArea freq+OHE+TargetEncoder, and OHE."""
     has_service_area = "ServiceArea" in X_sample.columns
     numeric_cols = X_sample.select_dtypes(include=[np.number]).columns.tolist()
     cat_cols = [
@@ -176,6 +346,13 @@ def build_preprocessor(
     if has_service_area:
         transformers.append(
             ("service_area", ServiceAreaEncoder(top_n=service_area_top_n), ["ServiceArea"])
+        )
+        transformers.append(
+            (
+                "service_area_te",
+                ServiceAreaTargetEncoder(cv_splits=target_encoder_cv, random_state=random_state),
+                ["ServiceArea"],
+            )
         )
 
     if cat_cols:
@@ -245,6 +422,13 @@ def _model_specs(scale_pos_weight: float, random_state: int) -> dict[str, tuple[
                 n_jobs=-1,
             ),
         ),
+        "BlendedGBDT": (
+            False,
+            lambda: BlendedGBDTClassifier(
+                scale_pos_weight=scale_pos_weight,
+                random_state=random_state,
+            ),
+        ),
     }
 
 
@@ -264,7 +448,7 @@ def _evaluate_probabilities(
     opt = optimize_threshold(
         y_true=y_true,
         y_pred_proba=probs,
-        ltv=ltv,
+        ltv_usd=ltv,
         segments=segments,
         contact_cost=contact_cost,
         success_rate=success_rate,
@@ -286,10 +470,10 @@ def _evaluate_probabilities(
         "recall_opt": float(recall_score(y_true, preds_opt, zero_division=0)),
         "precision_opt": float(precision_score(y_true, preds_opt, zero_division=0)),
         "f1_opt": float(f1_score(y_true, preds_opt, zero_division=0)),
-        "expected_net_profit_inr": float(impact_opt["expected_net_profit"]),
+        "expected_net_profit_usd": float(impact_opt["expected_net_profit_usd"]),
         "roi": float(impact_opt["roi"]),
-        "total_investment_inr": float(impact_opt["total_investment"]),
-        "gross_saved_inr": float(impact_opt["gross_saved_value"]),
+        "total_investment_usd": float(impact_opt["total_investment_usd"]),
+        "gross_saved_usd": float(impact_opt["gross_saved_value_usd"]),
         "fit_time_s": float(fit_time_s),
     }
 
@@ -301,7 +485,7 @@ def benchmark_models(
     model_names: list[str] | None = None,
     calibration_cv: int = 3,
     service_area_top_n: int = SERVICE_AREA_TOP_N,
-    contact_cost: float = CONTACT_COST_INR,
+    contact_cost: float = CONTACT_COST_USD,
     success_rate: float = OFFER_SUCCESS_RATE,
     random_state: int = RANDOM_STATE,
 ) -> dict[str, Any]:
@@ -402,7 +586,7 @@ def benchmark_models(
         )
 
     summary_df = pd.DataFrame(records).sort_values(
-        by=["expected_net_profit_inr", "roc_auc"],
+        by=["expected_net_profit_usd", "roc_auc"],
         ascending=[False, False],
     ).reset_index(drop=True)
 
@@ -415,19 +599,75 @@ def benchmark_models(
     }
 
 
-def _extract_base_estimators(fitted_model: Any) -> list[Any]:
-    """Unwrap Pipeline or CalibratedClassifierCV into underlying fitted estimators."""
+def _extract_weighted_estimators(
+    fitted_model: Any,
+    max_folds: int | None = None,
+) -> list[tuple[Any, float]]:
+    """Unwrap Pipeline, CalibratedClassifierCV, and BlendedGBDTClassifier into (tree_est, weight) pairs."""
     if isinstance(fitted_model, CalibratedClassifierCV):
-        estimators = []
-        for cc in fitted_model.calibrated_classifiers_:
+        cal_classifiers = list(fitted_model.calibrated_classifiers_)
+        if max_folds is not None:
+            cal_classifiers = cal_classifiers[: max(1, int(max_folds))]
+        n_folds = max(len(cal_classifiers), 1)
+        fold_weight = 1.0 / float(n_folds)
+        pairs: list[tuple[Any, float]] = []
+        for cc in cal_classifiers:
             est = cc.estimator
             if isinstance(est, Pipeline) and "model" in est.named_steps:
                 est = est.named_steps["model"]
-            estimators.append(est)
-        return estimators
-    if isinstance(fitted_model, Pipeline) and "model" in fitted_model.named_steps:
-        return [fitted_model.named_steps["model"]]
-    return [fitted_model]
+            if isinstance(est, BlendedGBDTClassifier):
+                for sub_est, sub_w in zip(est.estimators_, est.weights_):
+                    pairs.append((sub_est, fold_weight * float(sub_w)))
+            else:
+                pairs.append((est, fold_weight))
+        return pairs
+
+    est = fitted_model.named_steps["model"] if isinstance(fitted_model, Pipeline) and "model" in fitted_model.named_steps else fitted_model
+    if isinstance(est, BlendedGBDTClassifier):
+        return [(sub_est, float(sub_w)) for sub_est, sub_w in zip(est.estimators_, est.weights_)]
+    return [(est, 1.0)]
+
+
+def _extract_base_estimators(fitted_model: Any) -> list[Any]:
+    """Unwrap fitted model into flat list of underlying estimators."""
+    return [est for est, _ in _extract_weighted_estimators(fitted_model)]
+
+
+def _explainer_cache_key(est: Any) -> tuple[int, str]:
+    return (id(est), type(est).__name__)
+
+
+def _get_tree_explainer(est: Any) -> Any:
+    """Return a cached shap.TreeExplainer for the fitted tree estimator."""
+    key = _explainer_cache_key(est)
+    cached = _EXPLAINER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    explainer = shap.TreeExplainer(est)
+    _EXPLAINER_CACHE[key] = explainer
+    weakref.finalize(est, _EXPLAINER_CACHE.pop, key, None)
+    return explainer
+
+
+def warm_shap_explainers(bundle_or_model: Any, max_folds: int | None = 1) -> int:
+    """Pre-warm cached TreeExplainer objects for a bundle, mode sub-bundle, or fitted model."""
+    models_to_warm: list[Any] = []
+    if isinstance(bundle_or_model, dict):
+        if isinstance(bundle_or_model.get("modes"), dict):
+            for mode_sub in bundle_or_model["modes"].values():
+                if "model" in mode_sub:
+                    models_to_warm.append(mode_sub["model"])
+        elif "model" in bundle_or_model:
+            models_to_warm.append(bundle_or_model["model"])
+    else:
+        models_to_warm.append(bundle_or_model)
+
+    count = 0
+    for model in models_to_warm:
+        for est, _ in _extract_weighted_estimators(model, max_folds=max_folds):
+            _get_tree_explainer(est)
+            count += 1
+    return count
 
 
 def _normalize_shap_array(shap_values: Any) -> np.ndarray:
@@ -441,15 +681,26 @@ def _normalize_shap_array(shap_values: Any) -> np.ndarray:
     return arr
 
 
-def _compute_shap_matrix(fitted_model: Any, X_proc: np.ndarray) -> np.ndarray:
-    """Compute TreeExplainer SHAP matrix (averaged across calibrated fold estimators)."""
-    estimators = _extract_base_estimators(fitted_model)
+def _compute_shap_matrix(
+    fitted_model: Any,
+    X_proc: np.ndarray,
+    max_folds: int | None = None,
+) -> np.ndarray:
+    """Compute weighted TreeExplainer SHAP matrix using cached explainers."""
+    weighted_ests = _extract_weighted_estimators(fitted_model, max_folds=max_folds)
     shap_sum: np.ndarray | None = None
-    for est in estimators:
-        explainer = shap.TreeExplainer(est)
-        sv = _normalize_shap_array(explainer.shap_values(X_proc))
-        shap_sum = sv if shap_sum is None else (shap_sum + sv)
-    return shap_sum / float(len(estimators))
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="LightGBM binary classifier with TreeExplainer shap values output has changed*",
+            category=UserWarning,
+        )
+        for est, weight in weighted_ests:
+            explainer = _get_tree_explainer(est)
+            sv = _normalize_shap_array(explainer.shap_values(X_proc))
+            contrib = sv * float(weight)
+            shap_sum = contrib if shap_sum is None else (shap_sum + contrib)
+    return shap_sum
 
 
 def compute_shap_summary(
@@ -492,6 +743,7 @@ def explain_single_prediction(
     bundle_or_parts: dict[str, Any] | tuple[Any, ColumnTransformer],
     X_row_df: pd.DataFrame,
     top_n: int = 5,
+    fast_single_fold: bool = True,
 ) -> list[dict[str, Any]]:
     """Return top-N local SHAP drivers for a single customer row."""
     if isinstance(bundle_or_parts, dict):
@@ -511,7 +763,11 @@ def explain_single_prediction(
 
     X_proc = preprocessor.transform(X_in)
     feature_names = preprocessor.get_feature_names_out()
-    shap_row = _compute_shap_matrix(fitted_model, X_proc)[0]
+    shap_row = _compute_shap_matrix(
+        fitted_model,
+        X_proc,
+        max_folds=1 if fast_single_fold else None,
+    )[0]
 
     contributions = [
         {
@@ -631,19 +887,25 @@ def build_reference_profile(
 
 
 def get_feature_importance(model: Any, feature_names: list[str] | np.ndarray, top_n: int = 15) -> pd.DataFrame | None:
-    """Extract top feature importances from a fitted estimator, pipeline, or calibrated ensemble."""
-    estimators = _extract_base_estimators(model)
+    """Extract normalized weighted feature importances from an estimator, pipeline, or calibrated blend."""
+    weighted = _extract_weighted_estimators(model)
     importances: list[np.ndarray] = []
-    for est in estimators:
+    weights: list[float] = []
+    for est, w in weighted:
         if hasattr(est, "feature_importances_"):
-            importances.append(np.asarray(est.feature_importances_, dtype=float))
+            imp = np.asarray(est.feature_importances_, dtype=float)
         elif hasattr(est, "coef_"):
-            importances.append(np.abs(np.asarray(est.coef_[0], dtype=float)))
+            imp = np.abs(np.asarray(est.coef_[0], dtype=float))
+        else:
+            continue
+        total = float(imp.sum())
+        importances.append(imp / total if total > 0 else imp)
+        weights.append(float(w))
 
     if not importances:
         return None
 
-    avg_importance = np.mean(importances, axis=0)
+    avg_importance = np.average(importances, axis=0, weights=weights)
     return (
         pd.DataFrame({"feature": feature_names, "importance": avg_importance})
         .sort_values("importance", ascending=False)

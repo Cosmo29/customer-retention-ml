@@ -1,0 +1,24 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501}
+      - RETENTION_API_KEY=${RETENTION_API_KEY:-}
+      - PREDICTIONS_DB_PATH=/app/artifacts/predictions.db
+    volumes:
+      - ./artifacts:/app/artifacts
+    command: uvicorn backend.api:app --host 0.0.0.0 --port 8000
+
+  frontend:
+    build: .
+    ports:
+      - "8501:8501"
+    environment:
+      - PREDICTIONS_DB_PATH=/app/artifacts/predictions.db
+    volumes:
+      - ./artifacts:/app/artifacts
+    depends_on:
+      - api
+    command: streamlit run frontend/app.py --server.address 0.0.0.0 --server.port 8501

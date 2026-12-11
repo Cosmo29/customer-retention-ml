@@ -1,4 +1,4 @@
-"""SQLite prediction and delayed-outcome logging store."""
+"""SQLite prediction and delayed-outcome logging store (USD economics)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,29 @@ except ImportError:  # When backend/ is directly on sys.path
     from config import ROOT_DIR
 
 DEFAULT_DB_PATH = ROOT_DIR / "artifacts" / "predictions.db"
+DEFAULT_MODEL_VERSION = "cell2cell-xgb-usd"
+
+EXPECTED_COLUMNS = {
+    "id",
+    "timestamp",
+    "model_version",
+    "mode",
+    "customer_id",
+    "payload_json",
+    "churn_prob",
+    "will_churn",
+    "risk_level",
+    "uplift_segment",
+    "recommended_cutoff",
+    "ltv_usd",
+    "intervention_cost_usd",
+    "expected_roi",
+    "latency_ms",
+    "actual_churn",
+    "offer_sent",
+    "offer_accepted",
+    "outcome_updated_at",
+}
 
 
 def _utc_now_iso() -> str:
@@ -47,7 +70,7 @@ def _to_json_safe(obj: Any) -> Any:
 
 
 class PredictionStore:
-    """Lightweight SQLite persistence for predictions, latency, and delayed churn outcomes."""
+    """SQLite persistence for dual-mode predictions, latency, uplift segments, and delayed outcomes."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         env_path = os.getenv("PREDICTIONS_DB_PATH")
@@ -62,22 +85,35 @@ class PredictionStore:
         return conn
 
     def init_db(self) -> None:
-        """Create predictions table and indexes if they do not exist."""
+        """Create or cleanly migrate predictions table to current USD dual-mode schema."""
         with self._connect() as conn:
+            table_info = conn.execute("PRAGMA table_info(predictions)").fetchall()
+            if table_info:
+                existing_cols = {row["name"] for row in table_info}
+                if not {"ltv_usd", "intervention_cost_usd", "mode", "uplift_segment"}.issubset(existing_cols):
+                    conn.execute("DROP TABLE predictions")
+                elif "treatment_group" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE predictions ADD COLUMN treatment_group TEXT NOT NULL DEFAULT 'NONE'"
+                    )
+
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS predictions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
                     model_version TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'proactive',
                     customer_id TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     churn_prob REAL NOT NULL,
                     will_churn INTEGER NOT NULL,
                     risk_level TEXT NOT NULL,
+                    uplift_segment TEXT NOT NULL DEFAULT 'PERSUADABLE',
+                    treatment_group TEXT NOT NULL DEFAULT 'NONE',
                     recommended_cutoff REAL NOT NULL,
-                    ltv_inr REAL NOT NULL,
-                    intervention_cost_inr REAL NOT NULL,
+                    ltv_usd REAL NOT NULL,
+                    intervention_cost_usd REAL NOT NULL,
                     expected_roi REAL NOT NULL,
                     latency_ms REAL NOT NULL,
                     actual_churn INTEGER,
@@ -93,6 +129,9 @@ class PredictionStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_predictions_customer_id ON predictions(customer_id)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_predictions_mode ON predictions(mode)"
+            )
             conn.commit()
 
     def log_prediction(
@@ -103,11 +142,14 @@ class PredictionStore:
         will_churn: bool,
         risk_level: str,
         recommended_cutoff: float,
-        ltv_inr: float,
-        intervention_cost_inr: float,
+        ltv_usd: float,
+        intervention_cost_usd: float,
         expected_roi: float,
         latency_ms: float,
-        model_version: str = "cell2cell-xgb-v1",
+        mode: str = "proactive",
+        uplift_segment: str = "PERSUADABLE",
+        treatment_group: str = "NONE",
+        model_version: str = DEFAULT_MODEL_VERSION,
         timestamp: str | None = None,
     ) -> int:
         """Insert a single prediction record and return its row ID."""
@@ -117,22 +159,25 @@ class PredictionStore:
             cursor = conn.execute(
                 """
                 INSERT INTO predictions (
-                    timestamp, model_version, customer_id, payload_json,
-                    churn_prob, will_churn, risk_level, recommended_cutoff,
-                    ltv_inr, intervention_cost_inr, expected_roi, latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    timestamp, model_version, mode, customer_id, payload_json,
+                    churn_prob, will_churn, risk_level, uplift_segment, treatment_group,
+                    recommended_cutoff, ltv_usd, intervention_cost_usd, expected_roi, latency_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
                     str(model_version),
+                    str(mode),
                     str(customer_id),
                     payload_str,
                     float(churn_prob),
                     int(bool(will_churn)),
                     str(risk_level),
+                    str(uplift_segment),
+                    str(treatment_group),
                     float(recommended_cutoff),
-                    float(ltv_inr),
-                    float(intervention_cost_inr),
+                    float(ltv_usd),
+                    float(intervention_cost_usd),
                     float(expected_roi),
                     float(latency_ms),
                 ),
@@ -153,22 +198,25 @@ class PredictionStore:
                 cursor = conn.execute(
                     """
                     INSERT INTO predictions (
-                        timestamp, model_version, customer_id, payload_json,
-                        churn_prob, will_churn, risk_level, recommended_cutoff,
-                        ltv_inr, intervention_cost_inr, expected_roi, latency_ms
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        timestamp, model_version, mode, customer_id, payload_json,
+                        churn_prob, will_churn, risk_level, uplift_segment, treatment_group,
+                        recommended_cutoff, ltv_usd, intervention_cost_usd, expected_roi, latency_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ts,
-                        str(rec.get("model_version", "cell2cell-xgb-v1")),
+                        str(rec.get("model_version", DEFAULT_MODEL_VERSION)),
+                        str(rec.get("mode", "proactive")),
                         str(rec.get("customer_id", "BATCH_USER")),
                         payload_str,
                         float(rec["churn_prob"]),
                         int(bool(rec["will_churn"])),
                         str(rec["risk_level"]),
+                        str(rec.get("uplift_segment", "PERSUADABLE")),
+                        str(rec.get("treatment_group", "NONE")),
                         float(rec["recommended_cutoff"]),
-                        float(rec["ltv_inr"]),
-                        float(rec["intervention_cost_inr"]),
+                        float(rec["ltv_usd"]),
+                        float(rec["intervention_cost_usd"]),
                         float(rec["expected_roi"]),
                         float(rec["latency_ms"]),
                     ),
@@ -221,13 +269,19 @@ class PredictionStore:
             conn.commit()
             return int(cursor.rowcount)
 
-    def get_recent_predictions(self, limit: int = 500) -> list[dict[str, Any]]:
-        """Fetch most recent prediction records ordered newest first."""
+    def get_recent_predictions(self, limit: int = 500, mode: str | None = None) -> list[dict[str, Any]]:
+        """Fetch most recent prediction records ordered newest first, optionally filtered by mode."""
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM predictions ORDER BY id DESC LIMIT ?",
-                (int(limit),),
-            ).fetchall()
+            if mode is not None:
+                rows = conn.execute(
+                    "SELECT * FROM predictions WHERE mode = ? ORDER BY id DESC LIMIT ?",
+                    (str(mode), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM predictions ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
 
         results: list[dict[str, Any]] = []
         for row in rows:
@@ -239,27 +293,43 @@ class PredictionStore:
             results.append(item)
         return results
 
-    def get_metrics_summary(self) -> dict[str, Any]:
-        """Compute operational, business, and delayed-outcome summary metrics from SQLite."""
+    def get_metrics_summary(self, mode: str | None = None) -> dict[str, Any]:
+        """Compute operational, USD business, uplift, and delayed-outcome summary metrics."""
+        where_clause = " WHERE mode = ?" if mode is not None else ""
+        params: tuple[Any, ...] = (str(mode),) if mode is not None else ()
+
         with self._connect() as conn:
             agg = conn.execute(
-                """
+                f"""
                 SELECT
                     COUNT(*) AS total_predictions,
                     COALESCE(SUM(will_churn), 0) AS flagged_count,
                     AVG(churn_prob) AS avg_churn_prob,
                     AVG(latency_ms) AS avg_latency_ms,
-                    COALESCE(SUM(CASE WHEN will_churn = 1 THEN ltv_inr ELSE 0 END), 0.0) AS flagged_ltv_inr,
-                    COALESCE(SUM(CASE WHEN will_churn = 1 THEN intervention_cost_inr ELSE 0 END), 0.0) AS flagged_investment_inr,
+                    COALESCE(SUM(CASE WHEN will_churn = 1 THEN ltv_usd ELSE 0 END), 0.0) AS flagged_ltv_usd,
+                    COALESCE(SUM(CASE WHEN will_churn = 1 THEN intervention_cost_usd ELSE 0 END), 0.0) AS flagged_investment_usd,
                     AVG(expected_roi) AS avg_expected_roi,
                     COUNT(actual_churn) AS outcomes_recorded,
                     COALESCE(SUM(actual_churn), 0) AS realized_churn_count,
                     COALESCE(SUM(CASE WHEN offer_sent = 1 THEN 1 ELSE 0 END), 0) AS offers_sent_count,
                     COALESCE(SUM(CASE WHEN offer_accepted = 1 THEN 1 ELSE 0 END), 0) AS offers_accepted_count
-                FROM predictions
-                """
+                FROM predictions{where_clause}
+                """,
+                params,
             ).fetchone()
-            lat_rows = conn.execute("SELECT latency_ms FROM predictions").fetchall()
+            lat_rows = conn.execute(f"SELECT latency_ms FROM predictions{where_clause}", params).fetchall()
+            mode_rows = conn.execute(
+                f"SELECT mode, COUNT(*) AS cnt FROM predictions{where_clause} GROUP BY mode",
+                params,
+            ).fetchall()
+            uplift_rows = conn.execute(
+                f"SELECT uplift_segment, COUNT(*) AS cnt FROM predictions{where_clause} GROUP BY uplift_segment",
+                params,
+            ).fetchall()
+            treatment_rows = conn.execute(
+                f"SELECT treatment_group, COUNT(*) AS cnt FROM predictions{where_clause} GROUP BY treatment_group",
+                params,
+            ).fetchall()
 
         total = int(agg["total_predictions"])
         flagged = int(agg["flagged_count"])
@@ -270,15 +340,19 @@ class PredictionStore:
         p95_latency = float(np.percentile(latencies, 95)) if latencies else 0.0
 
         return {
+            "mode_filter": mode,
             "total_predictions": total,
             "flagged_count": flagged,
             "flag_rate": float(flagged / total) if total > 0 else 0.0,
             "avg_churn_prob": float(agg["avg_churn_prob"]) if agg["avg_churn_prob"] is not None else 0.0,
             "avg_latency_ms": float(agg["avg_latency_ms"]) if agg["avg_latency_ms"] is not None else 0.0,
             "p95_latency_ms": p95_latency,
-            "flagged_ltv_at_risk_inr": float(agg["flagged_ltv_inr"]),
-            "flagged_investment_inr": float(agg["flagged_investment_inr"]),
+            "flagged_ltv_at_risk_usd": float(agg["flagged_ltv_usd"]),
+            "flagged_investment_usd": float(agg["flagged_investment_usd"]),
             "avg_expected_roi": float(agg["avg_expected_roi"]) if agg["avg_expected_roi"] is not None else 0.0,
+            "mode_counts": {str(r["mode"]): int(r["cnt"]) for r in mode_rows},
+            "uplift_counts": {str(r["uplift_segment"]): int(r["cnt"]) for r in uplift_rows},
+            "treatment_group_counts": {str(r["treatment_group"]): int(r["cnt"]) for r in treatment_rows},
             "outcomes_recorded": outcomes,
             "realized_churn_count": int(agg["realized_churn_count"]),
             "realized_churn_rate": float(agg["realized_churn_count"] / outcomes) if outcomes > 0 else None,

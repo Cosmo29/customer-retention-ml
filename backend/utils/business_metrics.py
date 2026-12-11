@@ -1,5 +1,8 @@
-"""Business metrics, per-customer FN/FP cost modeling, and ROI threshold optimization."""
+"""Business metrics, USD unit economics, Top-K & Persuadables-band uplift targeting."""
 
+from __future__ import annotations
+
+import hashlib
 from typing import Any
 
 import numpy as np
@@ -7,31 +10,39 @@ import pandas as pd
 
 try:
     from backend.config import (
-        CONTACT_COST_INR,
+        CONTACT_COST_USD,
         CUSTOMER_LTV_MONTHS,
         DEFAULT_TOPK_FRACTIONS,
         GROSS_MARGIN,
         OFFER_SUCCESS_RATE,
+        PERSUADABLE_LOWER_PROB,
+        PERSUADABLE_UPPER_PROB,
+        PROACTIVE_OFFER_SUCCESS_RATE,
+        REACTIVE_CONTACT_COST_USD,
+        REACTIVE_OFFER_SUCCESS_RATE,
         RETENTION_PCT_HIGH,
         RETENTION_PCT_LOW,
         RETENTION_PCT_MID,
         SEGMENT_BINS,
         SEGMENT_LABELS,
-        USD_TO_INR,
     )
 except ImportError:  # When backend/ is directly on sys.path
     from config import (
-        CONTACT_COST_INR,
+        CONTACT_COST_USD,
         CUSTOMER_LTV_MONTHS,
         DEFAULT_TOPK_FRACTIONS,
         GROSS_MARGIN,
         OFFER_SUCCESS_RATE,
+        PERSUADABLE_LOWER_PROB,
+        PERSUADABLE_UPPER_PROB,
+        PROACTIVE_OFFER_SUCCESS_RATE,
+        REACTIVE_CONTACT_COST_USD,
+        REACTIVE_OFFER_SUCCESS_RATE,
         RETENTION_PCT_HIGH,
         RETENTION_PCT_LOW,
         RETENTION_PCT_MID,
         SEGMENT_BINS,
         SEGMENT_LABELS,
-        USD_TO_INR,
     )
 
 SEGMENT_OFFER_PCT = {
@@ -41,8 +52,38 @@ SEGMENT_OFFER_PCT = {
 }
 
 
+def classify_uplift_quadrant(
+    churn_prob: float,
+    lower_prob: float = PERSUADABLE_LOWER_PROB,
+    upper_prob: float = PERSUADABLE_UPPER_PROB,
+) -> str:
+    """Classify a customer into uplift targeting quadrant by calibrated churn probability."""
+    prob = float(churn_prob)
+    if prob < lower_prob:
+        return "SURE_THING"
+    if prob <= upper_prob:
+        return "PERSUADABLE"
+    return "LOST_CAUSE"
+
+
+def assign_treatment_group(
+    customer_id: str | int,
+    holdout_rate: float = 0.0,
+    salt: str = "cell2cell-ab",
+) -> str:
+    """Deterministically assign TREATMENT vs CONTROL_NO_OFFER via SHA-256 hash."""
+    rate = float(holdout_rate)
+    if rate <= 0.0:
+        return "TREATMENT"
+    if rate >= 1.0:
+        return "CONTROL_NO_OFFER"
+    digest = hashlib.sha256(f"{salt}:{customer_id}".encode("utf-8")).digest()
+    fraction = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    return "CONTROL_NO_OFFER" if fraction < rate else "TREATMENT"
+
+
 def _resolve_segment(monthly_revenue: float) -> str:
-    """Assign customer value segment using configured MonthlyRevenue bins."""
+    """Assign customer value segment using configured MonthlyRevenue USD bins."""
     if pd.isna(monthly_revenue):
         return SEGMENT_LABELS[1]
     if monthly_revenue > SEGMENT_BINS[2]:
@@ -52,13 +93,27 @@ def _resolve_segment(monthly_revenue: float) -> str:
     return SEGMENT_LABELS[0]
 
 
+def _resolve_mode_economics(
+    mode: str = "proactive",
+    contact_cost: float | None = None,
+    success_rate: float | None = None,
+) -> tuple[float, float]:
+    """Return (contact_cost_usd, success_rate) for proactive vs reactive mode."""
+    is_reactive = str(mode).strip().lower() == "reactive"
+    default_cost = REACTIVE_CONTACT_COST_USD if is_reactive else CONTACT_COST_USD
+    default_rate = REACTIVE_OFFER_SUCCESS_RATE if is_reactive else PROACTIVE_OFFER_SUCCESS_RATE
+    resolved_cost = float(default_cost if contact_cost is None else contact_cost)
+    resolved_rate = float(default_rate if success_rate is None else success_rate)
+    return resolved_cost, resolved_rate
+
+
 def _prepare_ltv_and_costs(
-    ltv: Any,
+    ltv_usd: Any,
     segments: Any = None,
-    contact_cost: float = CONTACT_COST_INR,
+    contact_cost: float = CONTACT_COST_USD,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute non-negative per-customer LTV and intervention cost arrays."""
-    ltv_arr = np.maximum(0.0, np.nan_to_num(np.asarray(ltv, dtype=float), nan=0.0))
+    """Compute non-negative per-customer LTV (USD) and intervention cost (USD) arrays."""
+    ltv_arr = np.maximum(0.0, np.nan_to_num(np.asarray(ltv_usd, dtype=float), nan=0.0))
 
     if segments is None:
         offer_pct = np.full(ltv_arr.shape, RETENTION_PCT_MID, dtype=float)
@@ -71,7 +126,7 @@ def _prepare_ltv_and_costs(
         )
         if offer_pct.shape != ltv_arr.shape:
             raise ValueError(
-                f"Length mismatch between ltv ({ltv_arr.shape}) and segments ({offer_pct.shape})."
+                f"Length mismatch between ltv_usd ({ltv_arr.shape}) and segments ({offer_pct.shape})."
             )
 
     offer_discount = offer_pct * ltv_arr
@@ -86,7 +141,7 @@ def _compute_impact_from_arrays(
     intervention_cost: np.ndarray,
     success_rate: float,
 ) -> dict[str, Any]:
-    """Core vectorized business impact calculation from pre-validated numpy arrays."""
+    """Core vectorized business impact calculation in USD from pre-validated arrays."""
     tp_mask = (y_t == 1) & (y_p == 1)
     fp_mask = (y_t == 0) & (y_p == 1)
     fn_mask = (y_t == 1) & (y_p == 0)
@@ -99,15 +154,15 @@ def _compute_impact_from_arrays(
     fn = int(fn_mask.sum())
     tn = int(tn_mask.sum())
 
-    baseline_loss = float(ltv_arr[actual_pos_mask].sum())
-    total_investment = float(intervention_cost[pred_pos_mask].sum())
-    gross_saved_value = float((success_rate * ltv_arr[tp_mask]).sum())
-    residual_churn_loss = float(
+    baseline_loss_usd = float(ltv_arr[actual_pos_mask].sum())
+    total_investment_usd = float(intervention_cost[pred_pos_mask].sum())
+    gross_saved_value_usd = float((success_rate * ltv_arr[tp_mask]).sum())
+    residual_churn_loss_usd = float(
         ltv_arr[fn_mask].sum() + ((1.0 - success_rate) * ltv_arr[tp_mask]).sum()
     )
-    total_cost_with_model = total_investment + residual_churn_loss
-    expected_net_profit = gross_saved_value - total_investment
-    roi = expected_net_profit / total_investment if total_investment > 0 else 0.0
+    total_cost_with_model_usd = total_investment_usd + residual_churn_loss_usd
+    expected_net_profit_usd = gross_saved_value_usd - total_investment_usd
+    roi = expected_net_profit_usd / total_investment_usd if total_investment_usd > 0 else 0.0
 
     return {
         "total_customers": int(len(y_t)),
@@ -118,12 +173,12 @@ def _compute_impact_from_arrays(
         "false_negatives": fn,
         "true_negatives": tn,
         "customers_retained": float(tp * success_rate),
-        "baseline_loss": baseline_loss,
-        "total_investment": total_investment,
-        "gross_saved_value": gross_saved_value,
-        "residual_churn_loss": residual_churn_loss,
-        "total_cost_with_model": total_cost_with_model,
-        "expected_net_profit": expected_net_profit,
+        "baseline_loss_usd": baseline_loss_usd,
+        "total_investment_usd": total_investment_usd,
+        "gross_saved_value_usd": gross_saved_value_usd,
+        "residual_churn_loss_usd": residual_churn_loss_usd,
+        "total_cost_with_model_usd": total_cost_with_model_usd,
+        "expected_net_profit_usd": expected_net_profit_usd,
         "roi": float(roi),
     }
 
@@ -131,24 +186,24 @@ def _compute_impact_from_arrays(
 def calculate_business_impact(
     y_true: Any,
     y_pred: Any,
-    ltv: Any,
+    ltv_usd: Any,
     segments: Any = None,
-    contact_cost: float = CONTACT_COST_INR,
+    contact_cost: float = CONTACT_COST_USD,
     success_rate: float = OFFER_SUCCESS_RATE,
 ) -> dict[str, Any]:
-    """Calculate per-customer FN/FP cost and Investment-vs-Profit ROI."""
+    """Calculate per-customer FN/FP cost and Investment-vs-Profit ROI in USD."""
     y_t = np.asarray(y_true, dtype=int)
     y_p = np.asarray(y_pred, dtype=int)
     if y_t.shape != y_p.shape:
         raise ValueError(f"Shape mismatch: y_true {y_t.shape} vs y_pred {y_p.shape}.")
 
     ltv_arr, intervention_cost = _prepare_ltv_and_costs(
-        ltv=ltv,
+        ltv_usd=ltv_usd,
         segments=segments,
         contact_cost=contact_cost,
     )
     if ltv_arr.shape != y_t.shape:
-        raise ValueError(f"Shape mismatch: ltv {ltv_arr.shape} vs y_true {y_t.shape}.")
+        raise ValueError(f"Shape mismatch: ltv_usd {ltv_arr.shape} vs y_true {y_t.shape}.")
 
     return _compute_impact_from_arrays(
         y_t=y_t,
@@ -162,25 +217,25 @@ def calculate_business_impact(
 def optimize_threshold(
     y_true: Any,
     y_pred_proba: Any,
-    ltv: Any,
+    ltv_usd: Any,
     segments: Any = None,
-    contact_cost: float = CONTACT_COST_INR,
+    contact_cost: float = CONTACT_COST_USD,
     success_rate: float = OFFER_SUCCESS_RATE,
     step: float = 0.01,
 ) -> dict[str, Any]:
-    """Sweep probability thresholds [0.05, 0.95] to maximize Expected Net Profit."""
+    """Sweep probability thresholds [0.05, 0.95] to maximize Expected Net Profit (USD)."""
     y_t = np.asarray(y_true, dtype=int)
     probs = np.asarray(y_pred_proba, dtype=float)
     if y_t.shape != probs.shape:
         raise ValueError(f"Shape mismatch: y_true {y_t.shape} vs y_pred_proba {probs.shape}.")
 
     ltv_arr, intervention_cost = _prepare_ltv_and_costs(
-        ltv=ltv,
+        ltv_usd=ltv_usd,
         segments=segments,
         contact_cost=contact_cost,
     )
     if ltv_arr.shape != y_t.shape:
-        raise ValueError(f"Shape mismatch: ltv {ltv_arr.shape} vs y_true {y_t.shape}.")
+        raise ValueError(f"Shape mismatch: ltv_usd {ltv_arr.shape} vs y_true {y_t.shape}.")
 
     thresholds = np.round(np.arange(0.05, 0.95 + step * 0.5, step), 4)
     rows: list[dict[str, float | int]] = []
@@ -198,19 +253,18 @@ def optimize_threshold(
         rows.append(
             {
                 "threshold": float(thresh),
-                "expected_net_profit": impact["expected_net_profit"],
+                "expected_net_profit_usd": impact["expected_net_profit_usd"],
                 "roi": impact["roi"],
-                "total_investment": impact["total_investment"],
-                "gross_saved_value": impact["gross_saved_value"],
-                "total_cost_with_model": impact["total_cost_with_model"],
+                "total_investment_usd": impact["total_investment_usd"],
+                "gross_saved_value_usd": impact["gross_saved_value_usd"],
+                "total_cost_with_model_usd": impact["total_cost_with_model_usd"],
                 "predicted_churners": impact["predicted_churners"],
             }
         )
 
     sweep_df = pd.DataFrame(rows)
-    best_idx = int(sweep_df["expected_net_profit"].idxmax())
-    best_row = sweep_df.loc[best_idx]
-    best_thresh = float(best_row["threshold"])
+    best_idx = int(sweep_df["expected_net_profit_usd"].idxmax())
+    best_thresh = float(sweep_df.loc[best_idx, "threshold"])
     best_impact = _compute_impact_from_arrays(
         y_t=y_t,
         y_p=(probs >= best_thresh).astype(int),
@@ -221,24 +275,24 @@ def optimize_threshold(
 
     return {
         "optimal_threshold": best_thresh,
-        "max_net_profit": float(best_impact["expected_net_profit"]),
+        "max_net_profit_usd": float(best_impact["expected_net_profit_usd"]),
         "roi_at_optimal": float(best_impact["roi"]),
-        "min_total_cost": float(best_impact["total_cost_with_model"]),
+        "min_total_cost_usd": float(best_impact["total_cost_with_model_usd"]),
         "impact_at_optimal": best_impact,
         "sweep_df": sweep_df,
         "thresholds": thresholds,
-        "net_profits": sweep_df["expected_net_profit"].to_numpy(dtype=float),
-        "total_costs": sweep_df["total_cost_with_model"].to_numpy(dtype=float),
+        "net_profits_usd": sweep_df["expected_net_profit_usd"].to_numpy(dtype=float),
+        "total_costs_usd": sweep_df["total_cost_with_model_usd"].to_numpy(dtype=float),
     }
 
 
 def evaluate_topk_targeting(
     y_true: Any,
     y_pred_proba: Any,
-    ltv: Any,
+    ltv_usd: Any,
     segments: Any = None,
     k_fractions: tuple[float, ...] | list[float] = DEFAULT_TOPK_FRACTIONS,
-    contact_cost: float = CONTACT_COST_INR,
+    contact_cost: float = CONTACT_COST_USD,
     success_rate: float = OFFER_SUCCESS_RATE,
 ) -> pd.DataFrame:
     """Evaluate budget-capped Top-K% targeting ranked by churn probability vs random baseline."""
@@ -252,12 +306,12 @@ def evaluate_topk_targeting(
         raise ValueError("Cannot evaluate Top-K targeting on an empty dataset.")
 
     ltv_arr, intervention_cost = _prepare_ltv_and_costs(
-        ltv=ltv,
+        ltv_usd=ltv_usd,
         segments=segments,
         contact_cost=contact_cost,
     )
     if ltv_arr.shape != y_t.shape:
-        raise ValueError(f"Shape mismatch: ltv {ltv_arr.shape} vs y_true {y_t.shape}.")
+        raise ValueError(f"Shape mismatch: ltv_usd {ltv_arr.shape} vs y_true {y_t.shape}.")
 
     sr = float(success_rate)
     order = np.argsort(-probs, kind="mergesort")
@@ -271,7 +325,7 @@ def evaluate_topk_targeting(
         intervention_cost=intervention_cost,
         success_rate=sr,
     )
-    treat_all_profit = float(treat_all_impact["expected_net_profit"])
+    treat_all_profit = float(treat_all_impact["expected_net_profit_usd"])
 
     rows: list[dict[str, float | int]] = []
     for k in k_fractions:
@@ -295,7 +349,7 @@ def evaluate_topk_targeting(
         precision_k = captured / n_target
         lift = precision_k / base_churn_rate if base_churn_rate > 0 else 0.0
         random_profit = (n_target / n_total) * treat_all_profit
-        incremental_profit = float(impact["expected_net_profit"]) - random_profit
+        incremental_profit = float(impact["expected_net_profit_usd"]) - random_profit
 
         rows.append(
             {
@@ -307,12 +361,145 @@ def evaluate_topk_targeting(
                 "recall_at_k": float(recall_k),
                 "precision_at_k": float(precision_k),
                 "lift_vs_random": float(lift),
-                "total_investment": float(impact["total_investment"]),
-                "gross_saved_value": float(impact["gross_saved_value"]),
-                "expected_net_profit": float(impact["expected_net_profit"]),
+                "total_investment_usd": float(impact["total_investment_usd"]),
+                "gross_saved_value_usd": float(impact["gross_saved_value_usd"]),
+                "expected_net_profit_usd": float(impact["expected_net_profit_usd"]),
                 "roi": float(impact["roi"]),
-                "random_baseline_profit": float(random_profit),
-                "incremental_profit_vs_random": float(incremental_profit),
+                "random_baseline_profit_usd": float(random_profit),
+                "incremental_profit_vs_random_usd": float(incremental_profit),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def evaluate_persuadables_targeting(
+    y_true: Any,
+    y_pred_proba: Any,
+    ltv_usd: Any,
+    segments: Any = None,
+    contact_cost: float = CONTACT_COST_USD,
+    success_rate: float = PROACTIVE_OFFER_SUCCESS_RATE,
+    lower_prob: float = PERSUADABLE_LOWER_PROB,
+    upper_prob: float = PERSUADABLE_UPPER_PROB,
+    max_targets: int | None = None,
+    holdout_rate: float = 0.0,
+    customer_ids: Any = None,
+) -> pd.DataFrame:
+    """Compare Persuadables-band uplift targeting (with optional capacity cap & A/B holdout) vs Top-30% & Blanket."""
+    y_t = np.asarray(y_true, dtype=int)
+    probs = np.asarray(y_pred_proba, dtype=float)
+    if y_t.shape != probs.shape:
+        raise ValueError(f"Shape mismatch: y_true {y_t.shape} vs y_pred_proba {probs.shape}.")
+
+    n_total = len(y_t)
+    if n_total == 0:
+        raise ValueError("Cannot evaluate Persuadables targeting on an empty dataset.")
+
+    ltv_arr, intervention_cost = _prepare_ltv_and_costs(
+        ltv_usd=ltv_usd,
+        segments=segments,
+        contact_cost=contact_cost,
+    )
+    if ltv_arr.shape != y_t.shape:
+        raise ValueError(f"Shape mismatch: ltv_usd {ltv_arr.shape} vs y_true {y_t.shape}.")
+
+    sr = float(success_rate)
+    total_actual_churners = int(y_t.sum())
+    base_churn_rate = total_actual_churners / n_total
+
+    sure_thing_mask = probs < lower_prob
+    persuadable_band_mask = (probs >= lower_prob) & (probs <= upper_prob)
+    lost_cause_mask = probs > upper_prob
+    expected_customer_net = (probs * sr * ltv_arr) - intervention_cost
+    eligible_ev_mask = persuadable_band_mask & (expected_customer_net > 0.0)
+
+    # Rank eligible +EV persuadables by expected_customer_net descending and apply capacity cap if given
+    selected_ev_mask = eligible_ev_mask.copy()
+    if max_targets is not None and int(max_targets) > 0:
+        eligible_indices = np.flatnonzero(eligible_ev_mask)
+        if len(eligible_indices) > int(max_targets):
+            ev_order = eligible_indices[np.argsort(-expected_customer_net[eligible_indices], kind="mergesort")]
+            selected_ev_mask = np.zeros(n_total, dtype=bool)
+            selected_ev_mask[ev_order[: int(max_targets)]] = True
+
+    # Apply deterministic A/B holdout control split on selected persuadables ($0 spend for controls)
+    control_mask = np.zeros(n_total, dtype=bool)
+    if float(holdout_rate) > 0.0:
+        ids_seq = list(range(n_total)) if customer_ids is None else list(customer_ids)
+        if len(ids_seq) != n_total:
+            raise ValueError(f"Length mismatch: customer_ids ({len(ids_seq)}) vs y_true ({n_total}).")
+        for idx in np.flatnonzero(selected_ev_mask):
+            if assign_treatment_group(ids_seq[idx], holdout_rate=float(holdout_rate)) == "CONTROL_NO_OFFER":
+                control_mask[idx] = True
+
+    persuadable_ev_treated_mask = selected_ev_mask & (~control_mask)
+    control_holdout_count = int(control_mask.sum())
+
+    top30_n = min(n_total, max(1, int(round(0.30 * n_total))))
+    order = np.argsort(-probs, kind="mergesort")
+    top30_mask = np.zeros(n_total, dtype=bool)
+    top30_mask[order[:top30_n]] = True
+
+    blanket_mask = np.ones(n_total, dtype=bool)
+    blanket_impact = _compute_impact_from_arrays(
+        y_t=y_t,
+        y_p=blanket_mask.astype(int),
+        ltv_arr=ltv_arr,
+        intervention_cost=intervention_cost,
+        success_rate=sr,
+    )
+    blanket_profit = float(blanket_impact["expected_net_profit_usd"])
+    blanket_spend = float(blanket_impact["total_investment_usd"])
+
+    strategy_masks = [
+        ("Persuadables (+EV in band)", persuadable_ev_treated_mask, control_holdout_count),
+        ("Persuadables (Full band)", persuadable_band_mask, 0),
+        ("Top-30% (Ranked)", top30_mask, 0),
+        ("Blanket Treat-All (100%)", blanket_mask, 0),
+    ]
+
+    sure_count = int(sure_thing_mask.sum())
+    pers_count = int(persuadable_band_mask.sum())
+    lost_count = int(lost_cause_mask.sum())
+
+    rows: list[dict[str, Any]] = []
+    for name, mask, holdout_cnt in strategy_masks:
+        y_p = mask.astype(int)
+        impact = _compute_impact_from_arrays(
+            y_t=y_t,
+            y_p=y_p,
+            ltv_arr=ltv_arr,
+            intervention_cost=intervention_cost,
+            success_rate=sr,
+        )
+        n_targeted = int(mask.sum())
+        captured = int(impact["true_positives"])
+        recall_val = captured / total_actual_churners if total_actual_churners > 0 else 0.0
+        precision_val = captured / n_targeted if n_targeted > 0 else 0.0
+        lift_val = precision_val / base_churn_rate if (base_churn_rate > 0 and n_targeted > 0) else 0.0
+        net_profit = float(impact["expected_net_profit_usd"])
+        spend = float(impact["total_investment_usd"])
+
+        rows.append(
+            {
+                "strategy": name,
+                "customers_targeted": n_targeted,
+                "control_holdout_count": int(holdout_cnt),
+                "target_share": float(n_targeted / n_total),
+                "churners_captured": captured,
+                "recall": float(recall_val),
+                "precision": float(precision_val),
+                "lift_vs_random": float(lift_val),
+                "total_investment_usd": spend,
+                "gross_saved_value_usd": float(impact["gross_saved_value_usd"]),
+                "expected_net_profit_usd": net_profit,
+                "roi": float(impact["roi"]),
+                "profit_vs_blanket_usd": float(net_profit - blanket_profit),
+                "spend_saved_vs_blanket_usd": float(blanket_spend - spend),
+                "sure_things_count": sure_count,
+                "persuadables_count": pers_count,
+                "lost_causes_count": lost_count,
             }
         )
 
@@ -322,37 +509,37 @@ def evaluate_topk_targeting(
 def calculate_customer_roi(
     monthly_revenue: float,
     tenure: float | None = None,
-    retention_cost: float | None = None,
+    retention_cost_usd: float | None = None,
     segment: str | None = None,
-    contact_cost: float = CONTACT_COST_INR,
+    contact_cost: float = CONTACT_COST_USD,
     success_rate: float = OFFER_SUCCESS_RATE,
 ) -> dict[str, Any]:
-    """Calculate single-customer margin-adjusted LTV, offer cost, and expected ROI."""
+    """Calculate single-customer margin-adjusted LTV, offer cost, and expected ROI in USD."""
     rev = max(0.0, 0.0 if pd.isna(monthly_revenue) else float(monthly_revenue))
-    ltv_gross = rev * CUSTOMER_LTV_MONTHS * USD_TO_INR
-    ltv = ltv_gross * GROSS_MARGIN
+    ltv_gross_usd = rev * CUSTOMER_LTV_MONTHS
+    ltv_usd = ltv_gross_usd * GROSS_MARGIN
 
     resolved_segment = segment if segment in SEGMENT_OFFER_PCT else _resolve_segment(rev)
     offer_pct = SEGMENT_OFFER_PCT.get(resolved_segment, RETENTION_PCT_MID)
 
-    if retention_cost is None:
-        offer_discount = offer_pct * ltv
-        total_cost = float(contact_cost) + offer_discount
+    if retention_cost_usd is None:
+        offer_discount = offer_pct * ltv_usd
+        total_cost_usd = float(contact_cost) + offer_discount
     else:
-        total_cost = float(retention_cost)
+        total_cost_usd = float(retention_cost_usd)
 
-    expected_gross_saved = ltv * float(success_rate)
-    expected_net_profit = expected_gross_saved - total_cost
-    roi = expected_net_profit / total_cost if total_cost > 0 else 0.0
-    worth_retaining = expected_gross_saved > total_cost
+    expected_gross_saved = ltv_usd * float(success_rate)
+    expected_net_profit = expected_gross_saved - total_cost_usd
+    roi = expected_net_profit / total_cost_usd if total_cost_usd > 0 else 0.0
+    worth_retaining = expected_gross_saved > total_cost_usd
 
     return {
         "segment": resolved_segment,
-        "ltv": float(ltv),
-        "ltv_gross": float(ltv_gross),
-        "retention_cost": float(total_cost),
-        "expected_value": float(expected_gross_saved),
-        "expected_net_profit": float(expected_net_profit),
+        "ltv_usd": float(ltv_usd),
+        "ltv_gross_usd": float(ltv_gross_usd),
+        "retention_cost_usd": float(total_cost_usd),
+        "expected_value_usd": float(expected_gross_saved),
+        "expected_net_profit_usd": float(expected_net_profit),
         "roi": float(roi),
         "worth_retaining": bool(worth_retaining),
         "tenure_months": None if tenure is None else float(tenure),
@@ -363,80 +550,114 @@ def get_retention_strategy(
     monthly_revenue: float,
     churn_prob: float,
     tenure: float | None = None,
+    mode: str = "proactive",
     retention_offers: dict[str, float] | None = None,
-    threshold: float = 0.20,
-    contact_cost: float = CONTACT_COST_INR,
-    success_rate: float = OFFER_SUCCESS_RATE,
+    threshold: float = 0.30,
+    contact_cost: float | None = None,
+    success_rate: float | None = None,
+    lower_prob: float = PERSUADABLE_LOWER_PROB,
+    upper_prob: float = PERSUADABLE_UPPER_PROB,
 ) -> dict[str, Any]:
-    """Get segment-specific retention strategy and expected ROI for a customer."""
+    """Get mode-aware, segment- and uplift-quadrant-specific retention strategy in USD."""
+    resolved_cost, resolved_rate = _resolve_mode_economics(
+        mode=mode,
+        contact_cost=contact_cost,
+        success_rate=success_rate,
+    )
     segment = _resolve_segment(monthly_revenue)
-    strategies = {
-        "High-Value": [
-            "Offer 2% LTV retention credit on annual commitment",
-            "Assign priority retention specialist",
-            "Waive roaming / overage fees for 3 billing cycles",
-        ],
-        "Medium-Value": [
-            "Offer 1.5% LTV plan credit on 12-month renewal",
-            "Provide handset upgrade voucher",
-            "Enable priority customer care routing",
-        ],
-        "Low-Value": [
-            "Offer 1% LTV bill credit",
-            "Proactive network/care check-in",
-            "Loyalty bonus minutes package",
-        ],
-    }
+    uplift_segment = classify_uplift_quadrant(
+        churn_prob=churn_prob,
+        lower_prob=lower_prob,
+        upper_prob=upper_prob,
+    )
 
-    if churn_prob >= 0.70:
+    if uplift_segment == "LOST_CAUSE":
+        actions = [
+            "Do not burn promotional credit; route to root-cause / exit feedback survey",
+            "Schedule senior save-desk review only if strategic account",
+            "Inspect handset age and network drop drivers before offering subsidy",
+        ]
+    elif uplift_segment == "SURE_THING":
+        actions = [
+            "No discount required; keep in low-cost automated lifecycle nurture",
+            "Monitor service quality metrics for sudden drop/care spikes",
+        ]
+    else:
+        segment_actions = {
+            "High-Value": [
+                "Offer 5% LTV retention credit on 12-month renewal",
+                "Assign dedicated retention specialist outreach",
+                "Waive roaming or overage fees for next 2 billing cycles",
+            ],
+            "Medium-Value": [
+                "Offer 4% LTV plan credit on annual commitment",
+                "Provide eligible handset upgrade voucher",
+                "Enable priority customer care routing",
+            ],
+            "Low-Value": [
+                "Offer 3% LTV bill credit via automated SMS/app campaign",
+                "Trigger proactive care & network quality check-in",
+                "Offer bonus minutes / data add-on pack",
+            ],
+        }
+        actions = segment_actions[segment]
+
+    if churn_prob >= upper_prob:
         risk_level = "HIGH"
-        urgency = "Immediate action required (48 hours)"
-    elif churn_prob >= threshold:
+        urgency = "Immediate escalated review (Lost-Cause guard)"
+    elif churn_prob >= max(threshold, lower_prob):
         risk_level = "MEDIUM"
-        urgency = "Contact within 1 week"
+        urgency = "Target now (Persuadable sweet spot)"
     else:
         risk_level = "LOW"
-        urgency = "Monitor for changes"
+        urgency = "Monitor only (Sure-Thing — save promo budget)"
 
     custom_cost = retention_offers.get(segment) if retention_offers is not None else None
     roi_calc = calculate_customer_roi(
         monthly_revenue=monthly_revenue,
         tenure=tenure,
-        retention_cost=custom_cost,
+        retention_cost_usd=custom_cost,
         segment=segment,
-        contact_cost=contact_cost,
-        success_rate=success_rate,
+        contact_cost=resolved_cost,
+        success_rate=resolved_rate,
     )
 
     return {
         "segment": segment,
+        "uplift_segment": uplift_segment,
+        "mode": str(mode).strip().lower(),
         "risk_level": risk_level,
         "churn_probability": float(churn_prob),
         "urgency": urgency,
-        "retention_cost": roi_calc["retention_cost"],
-        "recommended_actions": strategies[segment],
-        "ltv": roi_calc["ltv"],
-        "ltv_gross": roi_calc["ltv_gross"],
-        "expected_net_profit": roi_calc["expected_net_profit"],
+        "ltv_usd": roi_calc["ltv_usd"],
+        "ltv_gross_usd": roi_calc["ltv_gross_usd"],
+        "retention_cost_usd": roi_calc["retention_cost_usd"],
+        "expected_net_profit_usd": roi_calc["expected_net_profit_usd"],
         "expected_roi": roi_calc["roi"],
         "worth_retaining": roi_calc["worth_retaining"],
+        "recommended_actions": actions,
+        "contact_cost_used": resolved_cost,
+        "success_rate_used": resolved_rate,
     }
 
 
 def print_business_impact(impact: dict[str, Any]) -> None:
-    """Print formatted business impact summary."""
+    """Print formatted USD business impact summary."""
     print(f"\n{'='*70}")
-    print("BUSINESS IMPACT ANALYSIS")
+    print("BUSINESS IMPACT ANALYSIS (USD)")
     print(f"{'='*70}")
     print(f"Customer Base:       {impact['total_customers']:,}")
     print(f"Actual Churners:     {impact['actual_churners']:,}")
     print(f"Predicted Churners:  {impact['predicted_churners']:,}")
-    print(f"TP / FP / FN / TN:   {impact['true_positives']:,} / {impact['false_positives']:,} / {impact['false_negatives']:,} / {impact['true_negatives']:,}")
-    print(f"Baseline Loss:       Rs {impact['baseline_loss']:,.0f}")
-    print(f"Total Investment:    Rs {impact['total_investment']:,.0f}")
-    print(f"Gross Saved Value:   Rs {impact['gross_saved_value']:,.0f}")
-    print(f"Residual Churn Loss: Rs {impact['residual_churn_loss']:,.0f}")
-    print(f"Total Cost w/ Model: Rs {impact['total_cost_with_model']:,.0f}")
-    print(f"Expected Net Profit: Rs {impact['expected_net_profit']:,.0f}")
+    print(
+        f"TP / FP / FN / TN:   {impact['true_positives']:,} / {impact['false_positives']:,} / "
+        f"{impact['false_negatives']:,} / {impact['true_negatives']:,}"
+    )
+    print(f"Baseline Loss:       ${impact['baseline_loss_usd']:,.2f}")
+    print(f"Total Investment:    ${impact['total_investment_usd']:,.2f}")
+    print(f"Gross Saved Value:   ${impact['gross_saved_value_usd']:,.2f}")
+    print(f"Residual Churn Loss: ${impact['residual_churn_loss_usd']:,.2f}")
+    print(f"Total Cost w/ Model: ${impact['total_cost_with_model_usd']:,.2f}")
+    print(f"Expected Net Profit: ${impact['expected_net_profit_usd']:,.2f}")
     print(f"ROI:                 {impact['roi']:.2%}")
     print(f"{'='*70}\n")

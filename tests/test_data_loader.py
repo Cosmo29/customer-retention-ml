@@ -10,11 +10,12 @@ import pytest
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
-from backend.config import CUSTOMER_LTV_MONTHS, DATA_PATH, GROSS_MARGIN, REQUIRED_COLUMNS, USD_TO_INR
+from backend.config import CUSTOMER_LTV_MONTHS, DATA_PATH, GROSS_MARGIN, REQUIRED_COLUMNS
 from backend.core.data_loader import (
     clean_data,
     engineer_features,
     load_data,
+    prepare_inference_df,
     profile_dataset,
     validate_raw_data,
 )
@@ -42,6 +43,10 @@ def _make_sample_raw_df() -> pd.DataFrame:
             "MadeCallToRetentionTeam": ["Yes", "No", "Yes", "Yes", "No"],
             "OverageMinutes": [0.0, 10.0, 0.0, 50.0, 0.0],
             "AgeHH1": [30.0, np.nan, 45.0, 55.0, 40.0],
+            "InboundCalls": [0.0, 10.0, 20.0, 100.0, np.nan],
+            "OutboundCalls": [0.0, 9.0, 19.0, 99.0, 10.0],
+            "PeakCallsInOut": [10.0, 20.0, 40.0, 80.0, np.nan],
+            "OffPeakCallsInOut": [4.0, 9.0, 19.0, 39.0, 10.0],
         }
     )
 
@@ -118,8 +123,8 @@ def test_engineer_features_segments_and_edge_cases():
     assert featured.loc[3, "customer_segment"] == "High-Value"  # >200 MonthlyRevenue (250.0)
     assert pd.isna(featured.loc[4, "customer_segment"])         # NaN preserved (zero leakage)
 
-    # LTV_gross and margin-adjusted LTV
-    expected_gross_2 = 65.0 * CUSTOMER_LTV_MONTHS * USD_TO_INR
+    # LTV_gross and margin-adjusted LTV in USD
+    expected_gross_2 = 65.0 * CUSTOMER_LTV_MONTHS
     expected_margin_2 = expected_gross_2 * GROSS_MARGIN
     assert featured.loc[2, "LTV_gross"] == pytest.approx(expected_gross_2)
     assert featured.loc[2, "LTV"] == pytest.approx(expected_margin_2)
@@ -139,6 +144,39 @@ def test_engineer_features_segments_and_edge_cases():
     assert featured.loc[1, "has_handset_price"] == 1
     assert featured.loc[0, "made_retention_call"] == 1
     assert featured.loc[1, "made_retention_call"] == 0
+
+    # New behavioral & billing shock features (preserving NaNs)
+    assert featured.loc[2, "recurring_vs_total_rev"] == pytest.approx(65.0 - 60.0)
+    assert pd.isna(featured.loc[4, "recurring_vs_total_rev"])
+    assert featured.loc[1, "inbound_outbound_ratio"] == pytest.approx(10.0 / 10.0)
+    assert pd.isna(featured.loc[4, "inbound_outbound_ratio"])
+    assert featured.loc[2, "peak_offpeak_ratio"] == pytest.approx(40.0 / 20.0)
+    assert pd.isna(featured.loc[4, "peak_offpeak_ratio"])
+    assert featured.loc[0, "equipment_to_tenure_ratio"] == pytest.approx(0.0)
+    assert featured.loc[1, "equipment_to_tenure_ratio"] == pytest.approx(365.25 / (12 * 30.0))
+    assert pd.isna(featured.loc[4, "equipment_to_tenure_ratio"])
+    assert featured.loc[0, "calls_per_minute"] == pytest.approx(0.0)
+    assert featured.loc[1, "calls_per_minute"] == pytest.approx(19.0 / 200.0)
+    assert pd.isna(featured.loc[4, "calls_per_minute"])
+
+
+def test_prepare_inference_df_handles_new_behavioral_features_when_sparse():
+    feature_cols = [
+        "MonthlyRevenue",
+        "recurring_vs_total_rev",
+        "inbound_outbound_ratio",
+        "peak_offpeak_ratio",
+        "equipment_to_tenure_ratio",
+        "calls_per_minute",
+        "ServiceArea",
+    ]
+    sparse_record = [{"MonthlyRevenue": 60.0, "TotalRecurringCharge": 45.0, "MonthsInService": 12, "CurrentEquipmentDays": 360}]
+    aligned = prepare_inference_df(sparse_record, feature_cols)
+    assert aligned.loc[0, "recurring_vs_total_rev"] == pytest.approx(15.0)
+    assert aligned.loc[0, "equipment_to_tenure_ratio"] == pytest.approx(1.0)
+    for col in ("inbound_outbound_ratio", "peak_offpeak_ratio", "calls_per_minute"):
+        assert aligned[col].dtype == np.float64
+        assert pd.isna(aligned.loc[0, col])
 
 
 def test_profile_dataset_summary_structure():

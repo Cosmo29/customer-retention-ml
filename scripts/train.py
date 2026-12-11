@@ -1,14 +1,11 @@
-"""Production training pipeline for Cell2Cell churn prediction.
+"""Dual-mode production training pipeline for Cell2Cell churn prediction (USD economics).
 
-Workflow:
-1. Load & validate Cell2Cell data -> clean -> engineer features (zero leakage).
-2. Unbiased stratified 80/20 train/test split (40,837 train / 10,210 test).
-3. Optuna XGBoost hyperparameter tuning (5-fold StratifiedKFold on 80% train only).
-4. 3-way calibration comparison (uncalibrated vs sigmoid vs isotonic on 80% train CV).
-5. Final model training on 80% train + single frozen evaluation on 20% held-out test set.
-6. Top-K% budget-capped targeting evaluation & unconstrained profit threshold sweep.
-7. Global SHAP TreeExplainer feature importance + training drift reference profile.
-8. Save joblib bundle, JSON metadata, and 3 diagnostic figures.
+Includes:
+- Richer behavioral features + leak-free in-fold ServiceArea TargetEncoder
+- Optuna tuning for XGBoost (20 trials, 5-fold StratifiedKFold on 80% train)
+- 4-model 5-fold CV comparison: XGBoost vs LightGBM vs CatBoost vs BlendedGBDT (XGB+LGB+Cat)
+- 3-way calibration comparison (uncalibrated vs sigmoid vs isotonic)
+- Single frozen evaluation on 20% holdout test + Top-K & Persuadables USD ROI + SHAP + Drift profile
 
 Run: .venv\\Scripts\\python.exe scripts/train.py
 """
@@ -19,15 +16,19 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import joblib
 import matplotlib
 import numpy as np
 import optuna
 import pandas as pd
+from scipy.special import logit
 from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV, calibration_curve
+from sklearn.ensemble import RandomForestClassifier  # noqa: F401 - preloads OpenMP runtime DLLs on Windows
+from sklearn.isotonic import IsotonicRegression
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     average_precision_score,
     brier_score_loss,
@@ -39,6 +40,8 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
+from catboost import CatBoostClassifier
+from lightgbm import LGBMClassifier
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -48,20 +51,27 @@ sys.path.insert(0, str(ROOT))
 
 from backend.config import (
     CALIBRATION_CV_SPLITS,
-    CONTACT_COST_INR,
+    CONTACT_COST_USD,
+    CURRENCY_CODE,
     DATA_PATH,
     DEFAULT_TOPK_FRACTIONS,
     DRIFT_N_BINS,
     N_OPTUNA_TRIALS,
-    OFFER_SUCCESS_RATE,
     OPTUNA_CV_SPLITS,
+    PERSUADABLE_LOWER_PROB,
+    PERSUADABLE_UPPER_PROB,
+    PROACTIVE_OFFER_SUCCESS_RATE,
     RANDOM_STATE,
+    REACTIVE_CONTACT_COST_USD,
+    REACTIVE_OFFER_SUCCESS_RATE,
     RECOMMENDED_TOPK,
     SERVICE_AREA_TOP_N,
+    TARGET_ENCODER_CV_SPLITS,
     TEST_SIZE,
 )
 from backend.core.data_loader import clean_data, engineer_features, load_data
 from backend.models.classifier import (
+    BlendedGBDTClassifier,
     build_preprocessor,
     build_reference_profile,
     compute_shap_summary,
@@ -69,12 +79,32 @@ from backend.models.classifier import (
 )
 from backend.utils.business_metrics import (
     calculate_business_impact,
+    evaluate_persuadables_targeting,
     evaluate_topk_targeting,
     optimize_threshold,
 )
 
 ARTIFACTS_DIR = ROOT / "artifacts"
 FIGURES_DIR = ROOT / "docs" / "figures"
+
+DEFAULT_LGB_PARAMS = {
+    "n_estimators": 400,
+    "learning_rate": 0.04,
+    "num_leaves": 31,
+    "min_child_samples": 40,
+    "subsample": 0.85,
+    "subsample_freq": 1,
+    "colsample_bytree": 0.85,
+    "reg_alpha": 0.5,
+    "reg_lambda": 2.0,
+}
+
+DEFAULT_CAT_PARAMS = {
+    "iterations": 450,
+    "learning_rate": 0.05,
+    "depth": 6,
+    "l2_leaf_reg": 5.0,
+}
 
 
 def _make_xgb_estimator(
@@ -92,6 +122,36 @@ def _make_xgb_estimator(
     )
 
 
+def _make_lgb_estimator(
+    params: dict[str, Any],
+    scale_pos_weight: float,
+    random_state: int = RANDOM_STATE,
+) -> LGBMClassifier:
+    """Instantiate a regularized LGBMClassifier."""
+    return LGBMClassifier(
+        **params,
+        scale_pos_weight=scale_pos_weight,
+        random_state=random_state,
+        n_jobs=-1,
+        verbose=-1,
+    )
+
+
+def _make_cat_estimator(
+    params: dict[str, Any],
+    scale_pos_weight: float,
+    random_state: int = RANDOM_STATE,
+) -> CatBoostClassifier:
+    """Instantiate a regularized CatBoostClassifier."""
+    return CatBoostClassifier(
+        **params,
+        scale_pos_weight=scale_pos_weight,
+        random_seed=random_state,
+        thread_count=-1,
+        verbose=0,
+    )
+
+
 def tune_xgboost_optuna(
     X_train: pd.DataFrame,
     y_train: np.ndarray,
@@ -104,11 +164,28 @@ def tune_xgboost_optuna(
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     splits = list(skf.split(X_train, y_train))
 
+    # Precompute fold-preprocessed matrices once to avoid refitting TargetEncoder on every trial
+    fold_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = []
+    for tr_idx, val_idx in splits:
+        X_tr, y_tr = X_train.iloc[tr_idx], y_train[tr_idx]
+        X_val, y_val = X_train.iloc[val_idx], y_train[val_idx]
+        prep = build_preprocessor(
+            X_tr,
+            service_area_top_n=SERVICE_AREA_TOP_N,
+            scale_numeric=False,
+            target_encoder_cv=min(TARGET_ENCODER_CV_SPLITS, n_splits),
+            random_state=random_state,
+        )
+        X_tr_proc = prep.fit_transform(X_tr, y_tr)
+        X_val_proc = prep.transform(X_val)
+        spw = float((y_tr == 0).sum()) / float(max((y_tr == 1).sum(), 1))
+        fold_cache.append((X_tr_proc, y_tr, X_val_proc, y_val, spw))
+
     def objective(trial: optuna.Trial) -> float:
         params = {
-            "n_estimators": trial.suggest_int("n_estimators", 150, 450, step=50),
+            "n_estimators": trial.suggest_int("n_estimators", 150, 500, step=50),
             "max_depth": trial.suggest_int("max_depth", 3, 7),
-            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.15, log=True),
+            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.14, log=True),
             "subsample": trial.suggest_float("subsample", 0.65, 1.0),
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.65, 1.0),
             "min_child_weight": trial.suggest_int("min_child_weight", 1, 10),
@@ -116,19 +193,10 @@ def tune_xgboost_optuna(
             "reg_lambda": trial.suggest_float("reg_lambda", 1e-2, 10.0, log=True),
         }
         fold_aucs: list[float] = []
-        for step_idx, (tr_idx, val_idx) in enumerate(splits):
-            X_tr, y_tr = X_train.iloc[tr_idx], y_train[tr_idx]
-            X_val, y_val = X_train.iloc[val_idx], y_train[val_idx]
-
-            spw = float((y_tr == 0).sum()) / float(max((y_tr == 1).sum(), 1))
-            pipe = Pipeline(
-                [
-                    ("preprocessor", build_preprocessor(X_tr, service_area_top_n=SERVICE_AREA_TOP_N, scale_numeric=False)),
-                    ("model", _make_xgb_estimator(params, scale_pos_weight=spw, random_state=random_state)),
-                ]
-            )
-            pipe.fit(X_tr, y_tr)
-            preds = pipe.predict_proba(X_val)[:, 1]
+        for step_idx, (X_tr_proc, y_tr, X_val_proc, y_val, spw) in enumerate(fold_cache):
+            est = _make_xgb_estimator(params, scale_pos_weight=spw, random_state=random_state)
+            est.fit(X_tr_proc, y_tr)
+            preds = est.predict_proba(X_val_proc)[:, 1]
             fold_aucs.append(float(roc_auc_score(y_val, preds)))
             trial.report(float(np.mean(fold_aucs)), step=step_idx)
             if trial.should_prune():
@@ -143,54 +211,138 @@ def tune_xgboost_optuna(
     return dict(study.best_params), float(study.best_value)
 
 
-def compare_calibrations_cv(
+def compare_gbdt_candidates_cv(
     X_train: pd.DataFrame,
     y_train: np.ndarray,
-    best_params: dict[str, Any],
+    best_xgb_params: dict[str, Any],
+    lgb_params: dict[str, Any],
+    cat_params: dict[str, Any],
     n_splits: int = CALIBRATION_CV_SPLITS,
     random_state: int = RANDOM_STATE,
-) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
-    """Run 5-fold CV comparing uncalibrated, sigmoid, and isotonic calibration on X_train."""
+) -> tuple[pd.DataFrame, str, np.ndarray]:
+    """Compare XGBoost, LightGBM, CatBoost, and BlendedGBDT in 5-fold CV on X_train."""
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     splits = list(skf.split(X_train, y_train))
 
-    methods = ["uncalibrated", "sigmoid", "isotonic"]
-    oof_probs: dict[str, np.ndarray] = {m: np.zeros(len(X_train), dtype=float) for m in methods}
-    fit_times: dict[str, float] = {m: 0.0 for m in methods}
+    candidates = ["XGBoost", "LightGBM", "CatBoost", "BlendedGBDT"]
+    oof_probs: dict[str, np.ndarray] = {m: np.zeros(len(X_train), dtype=float) for m in candidates}
+    fit_times: dict[str, float] = {m: 0.0 for m in candidates}
 
     for tr_idx, val_idx in splits:
         X_tr, y_tr = X_train.iloc[tr_idx], y_train[tr_idx]
         X_val = X_train.iloc[val_idx]
+
+        prep = build_preprocessor(
+            X_tr,
+            service_area_top_n=SERVICE_AREA_TOP_N,
+            scale_numeric=False,
+            target_encoder_cv=min(TARGET_ENCODER_CV_SPLITS, n_splits),
+            random_state=random_state,
+        )
+        X_tr_proc = prep.fit_transform(X_tr, y_tr)
+        X_val_proc = prep.transform(X_val)
         spw = float((y_tr == 0).sum()) / float(max((y_tr == 1).sum(), 1))
 
-        base_pipe = Pipeline(
-            [
-                ("preprocessor", build_preprocessor(X_tr, service_area_top_n=SERVICE_AREA_TOP_N, scale_numeric=False)),
-                ("model", _make_xgb_estimator(best_params, scale_pos_weight=spw, random_state=random_state)),
-            ]
-        )
-
-        # Uncalibrated
         t0 = time.perf_counter()
-        uncal = clone(base_pipe)
-        uncal.fit(X_tr, y_tr)
-        fit_times["uncalibrated"] += time.perf_counter() - t0
-        oof_probs["uncalibrated"][val_idx] = uncal.predict_proba(X_val)[:, 1]
+        xgb_clf = _make_xgb_estimator(best_xgb_params, scale_pos_weight=spw, random_state=random_state).fit(X_tr_proc, y_tr)
+        fit_times["XGBoost"] += time.perf_counter() - t0
+        p_xgb = xgb_clf.predict_proba(X_val_proc)[:, 1]
+        oof_probs["XGBoost"][val_idx] = p_xgb
 
-        # Sigmoid & Isotonic
-        for cal_method in ("sigmoid", "isotonic"):
-            t1 = time.perf_counter()
-            cal_clf = CalibratedClassifierCV(
-                estimator=clone(base_pipe),
-                method=cal_method,
-                cv=n_splits,
-            )
-            cal_clf.fit(X_tr, y_tr)
-            fit_times[cal_method] += time.perf_counter() - t1
-            oof_probs[cal_method][val_idx] = cal_clf.predict_proba(X_val)[:, 1]
+        t1 = time.perf_counter()
+        lgb_clf = _make_lgb_estimator(lgb_params, scale_pos_weight=spw, random_state=random_state).fit(X_tr_proc, y_tr)
+        fit_times["LightGBM"] += time.perf_counter() - t1
+        p_lgb = lgb_clf.predict_proba(X_val_proc)[:, 1]
+        oof_probs["LightGBM"][val_idx] = p_lgb
+
+        t2 = time.perf_counter()
+        cat_clf = _make_cat_estimator(cat_params, scale_pos_weight=spw, random_state=random_state).fit(X_tr_proc, y_tr)
+        fit_times["CatBoost"] += time.perf_counter() - t2
+        p_cat = cat_clf.predict_proba(X_val_proc)[:, 1]
+        oof_probs["CatBoost"][val_idx] = p_cat
+
+        oof_probs["BlendedGBDT"][val_idx] = (p_xgb + p_lgb + p_cat) / 3.0
+        fit_times["BlendedGBDT"] = fit_times["XGBoost"] + fit_times["LightGBM"] + fit_times["CatBoost"]
 
     rows = []
-    for method in methods:
+    for name in candidates:
+        probs = oof_probs[name]
+        rows.append(
+            {
+                "model": name,
+                "roc_auc": float(roc_auc_score(y_train, probs)),
+                "pr_auc": float(average_precision_score(y_train, probs)),
+                "brier_score": float(brier_score_loss(y_train, probs)),
+                "fit_time_s": float(fit_times[name]),
+            }
+        )
+
+    comparison_df = pd.DataFrame(rows).sort_values("roc_auc", ascending=False).reset_index(drop=True)
+    winner = str(comparison_df.loc[0, "model"])
+    return comparison_df, winner, oof_probs[winner]
+
+
+def _build_estimator_factory(
+    model_name: str,
+    best_xgb_params: dict[str, Any],
+    lgb_params: dict[str, Any],
+    cat_params: dict[str, Any],
+    random_state: int,
+) -> Callable[[float], Any]:
+    """Return a factory (scale_pos_weight -> estimator) for the selected model family."""
+    if model_name == "BlendedGBDT":
+        return lambda spw: BlendedGBDTClassifier(
+            xgb_params=best_xgb_params,
+            lgb_params=lgb_params,
+            cat_params=cat_params,
+            weights=(1.0, 1.0, 1.0),
+            scale_pos_weight=spw,
+            random_state=random_state,
+        )
+    if model_name == "LightGBM":
+        return lambda spw: _make_lgb_estimator(lgb_params, scale_pos_weight=spw, random_state=random_state)
+    if model_name == "CatBoost":
+        return lambda spw: _make_cat_estimator(cat_params, scale_pos_weight=spw, random_state=random_state)
+    return lambda spw: _make_xgb_estimator(best_xgb_params, scale_pos_weight=spw, random_state=random_state)
+
+
+def compare_calibrations_cv(
+    oof_raw_probs: np.ndarray,
+    y_train: np.ndarray,
+    n_splits: int = CALIBRATION_CV_SPLITS,
+    random_state: int = RANDOM_STATE,
+) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
+    """Compare uncalibrated, sigmoid, and isotonic calibration strictly out-of-fold on CV scores."""
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    splits = list(skf.split(oof_raw_probs.reshape(-1, 1), y_train))
+
+    raw_clipped = np.clip(np.asarray(oof_raw_probs, dtype=float), 1e-6, 1.0 - 1e-6)
+    raw_logits = logit(raw_clipped).reshape(-1, 1)
+
+    oof_probs: dict[str, np.ndarray] = {
+        "uncalibrated": raw_clipped.copy(),
+        "sigmoid": np.zeros(len(y_train), dtype=float),
+        "isotonic": np.zeros(len(y_train), dtype=float),
+    }
+    fit_times: dict[str, float] = {"uncalibrated": 0.0, "sigmoid": 0.0, "isotonic": 0.0}
+
+    for tr_idx, val_idx in splits:
+        y_tr = y_train[tr_idx]
+
+        t0 = time.perf_counter()
+        platt = LogisticRegression(C=1e6, solver="lbfgs")
+        platt.fit(raw_logits[tr_idx], y_tr)
+        fit_times["sigmoid"] += time.perf_counter() - t0
+        oof_probs["sigmoid"][val_idx] = platt.predict_proba(raw_logits[val_idx])[:, 1]
+
+        t1 = time.perf_counter()
+        iso = IsotonicRegression(out_of_bounds="clip")
+        iso.fit(raw_clipped[tr_idx], y_tr)
+        fit_times["isotonic"] += time.perf_counter() - t1
+        oof_probs["isotonic"][val_idx] = iso.predict(raw_clipped[val_idx])
+
+    rows = []
+    for method in ("uncalibrated", "sigmoid", "isotonic"):
         probs = oof_probs[method]
         rows.append(
             {
@@ -203,8 +355,7 @@ def compare_calibrations_cv(
             }
         )
 
-    comparison_df = pd.DataFrame(rows)
-    return comparison_df, oof_probs
+    return pd.DataFrame(rows), oof_probs
 
 
 def select_calibration_method(comparison_df: pd.DataFrame) -> str:
@@ -212,7 +363,6 @@ def select_calibration_method(comparison_df: pd.DataFrame) -> str:
     by_method = comparison_df.set_index("calibration_method")
     min_brier = float(by_method["brier_score"].min())
 
-    # Prefer sigmoid if it achieves near-minimum Brier (within 0.002) while preserving higher ROC-AUC
     calibrated = by_method.loc[[m for m in ("sigmoid", "isotonic") if m in by_method.index]]
     if not calibrated.empty:
         near_min = calibrated[calibrated["brier_score"] <= min_brier + 0.002]
@@ -228,19 +378,21 @@ def _compute_classification_metrics(
     y_true: np.ndarray,
     probs: np.ndarray,
     threshold: float,
-    ltv: np.ndarray,
+    ltv_usd: np.ndarray,
     segments: pd.Series | None,
+    contact_cost_usd: float,
+    success_rate: float,
 ) -> dict[str, Any]:
-    """Compute statistical and business metrics at threshold 0.50 and at chosen threshold."""
+    """Compute statistical and USD business metrics at threshold 0.50 and chosen threshold."""
     preds_050 = (probs >= 0.50).astype(int)
     preds_opt = (probs >= threshold).astype(int)
     impact_opt = calculate_business_impact(
         y_true=y_true,
         y_pred=preds_opt,
-        ltv=ltv,
+        ltv_usd=ltv_usd,
         segments=segments,
-        contact_cost=CONTACT_COST_INR,
-        success_rate=OFFER_SUCCESS_RATE,
+        contact_cost=contact_cost_usd,
+        success_rate=success_rate,
     )
     return {
         "roc_auc": float(roc_auc_score(y_true, probs)),
@@ -253,24 +405,24 @@ def _compute_classification_metrics(
         "recall_at_threshold": float(recall_score(y_true, preds_opt, zero_division=0)),
         "precision_at_threshold": float(precision_score(y_true, preds_opt, zero_division=0)),
         "f1_at_threshold": float(f1_score(y_true, preds_opt, zero_division=0)),
-        "expected_net_profit_inr": float(impact_opt["expected_net_profit"]),
+        "expected_net_profit_usd": float(impact_opt["expected_net_profit_usd"]),
         "roi_at_threshold": float(impact_opt["roi"]),
-        "total_investment_inr": float(impact_opt["total_investment"]),
-        "gross_saved_inr": float(impact_opt["gross_saved_value"]),
+        "total_investment_usd": float(impact_opt["total_investment_usd"]),
+        "gross_saved_usd": float(impact_opt["gross_saved_value_usd"]),
     }
 
 
-def _plot_feature_importance(shap_df: pd.DataFrame, output_path: Path) -> None:
+def _plot_feature_importance(shap_df: pd.DataFrame, model_label: str, output_path: Path) -> None:
     """Save horizontal bar chart of Top-N global SHAP feature importances."""
     plot_df = shap_df.sort_values("mean_abs_shap", ascending=True)
     fig, ax = plt.subplots(figsize=(9, 5.5))
     colors = ["#ef4444" if val > 0 else "#2563eb" for val in plot_df["mean_shap"]]
     ax.barh(plot_df["feature"], plot_df["mean_abs_shap"], color=colors, alpha=0.9)
     ax.set_xlabel("Mean |SHAP Value| (Impact on Churn Log-Odds)")
-    ax.set_title("Top Global Churn Drivers (XGBoost TreeExplainer SHAP)")
+    ax.set_title(f"Top Global Churn Drivers — Proactive {model_label} (SHAP)")
     ax.grid(axis="x", linestyle="--", alpha=0.4)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150)
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -280,22 +432,21 @@ def _plot_threshold_and_profit_curve(
     optimal_threshold: float,
     output_path: Path,
 ) -> None:
-    """Save 2-panel threshold profit sweep and Top-K% incremental profit curve."""
+    """Save 2-panel USD threshold profit sweep and Top-K% incremental profit curve."""
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.2))
 
-    # Left: threshold sweep on 80% train OOF
     ax0 = axes[0]
     ax0.plot(
         train_sweep_df["threshold"],
-        train_sweep_df["expected_net_profit"] / 1e6,
-        label="Expected Net Profit (M INR)",
+        train_sweep_df["expected_net_profit_usd"] / 1e3,
+        label="Expected Net Profit ($K USD)",
         color="#16a34a",
         linewidth=2.2,
     )
     ax0.plot(
         train_sweep_df["threshold"],
-        train_sweep_df["total_investment"] / 1e6,
-        label="Total Intervention Spend (M INR)",
+        train_sweep_df["total_investment_usd"] / 1e3,
+        label="Total Intervention Spend ($K USD)",
         color="#f59e0b",
         linewidth=1.8,
         linestyle="--",
@@ -308,36 +459,35 @@ def _plot_threshold_and_profit_curve(
         label=f"Unconstrained Optimal ({optimal_threshold:.2f})",
     )
     ax0.set_xlabel("Probability Threshold")
-    ax0.set_ylabel("INR (Millions)")
-    ax0.set_title("Unconstrained Profit & Spend vs Threshold (Train OOF)")
+    ax0.set_ylabel("USD (Thousands)")
+    ax0.set_title("Proactive Net Profit & Spend vs Threshold (Train OOF)")
     ax0.legend(loc="best", fontsize=8.5)
     ax0.grid(alpha=0.35)
 
-    # Right: Top-K% budget-capped targeting on 20% test set
     ax1 = axes[1]
     k_labels = [f"Top {int(k)}%" for k in topk_test_df["k_pct"]]
     x = np.arange(len(k_labels))
     width = 0.36
     ax1.bar(
         x - width / 2,
-        topk_test_df["expected_net_profit"] / 1e6,
+        topk_test_df["expected_net_profit_usd"] / 1e3,
         width=width,
         label="Model Top-K Profit",
         color="#2563eb",
     )
     ax1.bar(
         x + width / 2,
-        topk_test_df["random_baseline_profit"] / 1e6,
+        topk_test_df["random_baseline_profit_usd"] / 1e3,
         width=width,
         label="Random Baseline Profit",
         color="#94a3b8",
     )
-    y_max = float(max(topk_test_df["expected_net_profit"].max(), 0.0) / 1e6)
-    y_offset = max(y_max * 0.02, 0.005)
+    y_max = float(max(topk_test_df["expected_net_profit_usd"].max(), 0.0) / 1e3)
+    y_offset = max(y_max * 0.02, 0.5)
     for idx, row in topk_test_df.iterrows():
         ax1.text(
             idx - width / 2,
-            (row["expected_net_profit"] / 1e6) + y_offset,
+            (row["expected_net_profit_usd"] / 1e3) + y_offset,
             f"{row['lift_vs_random']:.2f}x",
             ha="center",
             fontsize=8,
@@ -346,8 +496,8 @@ def _plot_threshold_and_profit_curve(
         )
     ax1.set_xticks(x)
     ax1.set_xticklabels(k_labels)
-    ax1.set_ylabel("Expected Net Profit (M INR)")
-    ax1.set_title("20% Holdout Test: Budget-Capped Top-K% Profit & Lift")
+    ax1.set_ylabel("Expected Net Profit ($K USD)")
+    ax1.set_title("20% Holdout Test: Budget-Capped Top-K% Profit & Lift (USD)")
     ax1.margins(y=0.18)
     ax1.legend(loc="best", fontsize=8.5)
     ax1.grid(axis="y", alpha=0.35)
@@ -401,12 +551,337 @@ def _plot_calibration_curve(
 
     ax.set_xlabel("Mean Predicted Churn Probability")
     ax.set_ylabel("Observed Churn Fraction")
-    ax.set_title("Probability Calibration Reliability Diagram")
+    ax.set_title("Probability Calibration Reliability Diagram (Proactive)")
     ax.legend(loc="upper left", fontsize=8.5)
     ax.grid(alpha=0.35)
     fig.tight_layout()
-    fig.savefig(output_path, dpi=150)
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
+
+
+def _plot_proactive_vs_reactive(
+    proactive_res: dict[str, Any],
+    reactive_res: dict[str, Any],
+    output_path: Path,
+) -> None:
+    """Save side-by-side comparison of Proactive vs Reactive statistical & USD business metrics."""
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.2))
+
+    ax0 = axes[0]
+    metric_names = ["ROC-AUC", "PR-AUC", "Brier Score"]
+    pro_vals = [
+        proactive_res["bundle"]["test_metrics"]["roc_auc"],
+        proactive_res["bundle"]["test_metrics"]["pr_auc"],
+        proactive_res["bundle"]["test_metrics"]["brier_score"],
+    ]
+    rea_vals = [
+        reactive_res["bundle"]["test_metrics"]["roc_auc"],
+        reactive_res["bundle"]["test_metrics"]["pr_auc"],
+        reactive_res["bundle"]["test_metrics"]["brier_score"],
+    ]
+    x = np.arange(len(metric_names))
+    w = 0.35
+    ax0.bar(x - w / 2, pro_vals, width=w, label="Proactive (No Retention Leakage)", color="#2563eb")
+    ax0.bar(x + w / 2, rea_vals, width=w, label="Reactive (Save-Desk Features)", color="#0d9488")
+    for idx in range(len(metric_names)):
+        ax0.text(idx - w / 2, pro_vals[idx] + 0.012, f"{pro_vals[idx]:.3f}", ha="center", fontsize=8.5)
+        ax0.text(idx + w / 2, rea_vals[idx] + 0.012, f"{rea_vals[idx]:.3f}", ha="center", fontsize=8.5)
+    ax0.set_xticks(x)
+    ax0.set_xticklabels(metric_names)
+    ax0.set_ylim(0, 0.85)
+    ax0.set_title("20% Holdout Test: Proactive vs Reactive Discrimination")
+    ax0.legend(loc="best", fontsize=8.5)
+    ax0.grid(axis="y", alpha=0.35)
+
+    ax1 = axes[1]
+    pro_pers = proactive_res["persuadables_test_df"].set_index("strategy")["expected_net_profit_usd"] / 1e3
+    rea_pers = reactive_res["persuadables_test_df"].set_index("strategy")["expected_net_profit_usd"] / 1e3
+    strat_labels = ["Persuadables (+EV in band)", "Top-30% (Ranked)", "Blanket Treat-All (100%)"]
+    pro_prof = [float(pro_pers[s]) for s in strat_labels]
+    rea_prof = [float(rea_pers[s]) for s in strat_labels]
+
+    x2 = np.arange(len(strat_labels))
+    ax1.bar(x2 - w / 2, pro_prof, width=w, label="Proactive ($2 / 25% save)", color="#2563eb")
+    ax1.bar(x2 + w / 2, rea_prof, width=w, label="Reactive ($5 / 35% save)", color="#0d9488")
+    y_off = max(max([abs(v) for v in (pro_prof + rea_prof)], default=0.0) * 0.02, 0.1)
+    for idx in range(len(strat_labels)):
+        ax1.text(idx - w / 2, max(pro_prof[idx], 0.0) + y_off, f"${pro_prof[idx]:.0f}K", ha="center", fontsize=8)
+        ax1.text(idx + w / 2, max(rea_prof[idx], 0.0) + y_off, f"${rea_prof[idx]:.0f}K", ha="center", fontsize=8)
+    ax1.set_xticks(x2)
+    ax1.set_xticklabels(["Persuadables\n(0.30-0.75 +EV)", "Top-30%\n(Ranked)", "Blanket\nTreat-All"], fontsize=9)
+    ax1.set_ylabel("Expected Net Profit ($K USD)")
+    ax1.set_title("20% Holdout Test: Targeting Strategy Profit ($K USD)")
+    ax1.margins(y=0.18)
+    ax1.legend(loc="best", fontsize=8.5)
+    ax1.grid(axis="y", alpha=0.35)
+
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _train_single_mode(
+    df: pd.DataFrame,
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    mode_name: str,
+    include_retention_features: bool,
+    contact_cost_usd: float,
+    success_rate: float,
+    n_trials: int,
+    cv_splits: int,
+) -> dict[str, Any]:
+    """Train, tune, benchmark GBDT blend, calibrate, evaluate, and explain one mode."""
+    print(f"\n{'=' * 72}")
+    print(
+        f"TRAINING MODE: {mode_name.upper()} (include_retention_features={include_retention_features}, "
+        f"contact=${contact_cost_usd:.2f}, save_rate={success_rate:.0%})"
+    )
+    print(f"{'=' * 72}")
+
+    y_all = df["Churn"].to_numpy(dtype=int)
+    ltv_all = df["LTV"].to_numpy(dtype=float)
+    seg_all = df["customer_segment"]
+    X_all = prepare_feature_matrix(df, include_retention_features=include_retention_features)
+
+    X_train, y_train = X_all.iloc[train_idx].reset_index(drop=True), y_all[train_idx]
+    X_test, y_test = X_all.iloc[test_idx].reset_index(drop=True), y_all[test_idx]
+    ltv_train, ltv_test = ltv_all[train_idx], ltv_all[test_idx]
+    seg_train = seg_all.iloc[train_idx].reset_index(drop=True)
+    seg_test = seg_all.iloc[test_idx].reset_index(drop=True)
+
+    # 1. Optuna XGBoost tuning strictly inside 80% train
+    best_xgb_params, best_optuna_auc = tune_xgboost_optuna(
+        X_train=X_train,
+        y_train=y_train,
+        n_trials=n_trials,
+        n_splits=cv_splits,
+        random_state=RANDOM_STATE,
+    )
+    print(f"[{mode_name}] Optuna Best XGB ROC-AUC (CV): {best_optuna_auc:.5f}")
+    print(f"[{mode_name}] Best XGB Params: {best_xgb_params}")
+
+    # Scale-down iterations gracefully only during fast synthetic smoke tests
+    is_smoke = len(X_train) < 1000
+    lgb_params = {**DEFAULT_LGB_PARAMS, "n_estimators": 80, "min_child_samples": 10} if is_smoke else dict(DEFAULT_LGB_PARAMS)
+    cat_params = {**DEFAULT_CAT_PARAMS, "iterations": 80} if is_smoke else dict(DEFAULT_CAT_PARAMS)
+
+    # 2. Compare Optuna-XGBoost vs LightGBM vs CatBoost vs BlendedGBDT on 5-fold CV
+    model_comparison_df, selected_model_name, winner_oof_raw = compare_gbdt_candidates_cv(
+        X_train=X_train,
+        y_train=y_train,
+        best_xgb_params=best_xgb_params,
+        lgb_params=lgb_params,
+        cat_params=cat_params,
+        n_splits=cv_splits,
+        random_state=RANDOM_STATE,
+    )
+    print(f"\n=== [{mode_name}] 4-Model GBDT CV Comparison (80% Train) ===")
+    print(model_comparison_df.to_string(index=False))
+    print(f"[{mode_name}] Selected model family: {selected_model_name}")
+
+    estimator_factory = _build_estimator_factory(
+        model_name=selected_model_name,
+        best_xgb_params=best_xgb_params,
+        lgb_params=lgb_params,
+        cat_params=cat_params,
+        random_state=RANDOM_STATE,
+    )
+
+    # 3. 3-way calibration comparison out-of-fold on winning model's CV probabilities
+    cal_comparison_df, oof_probs = compare_calibrations_cv(
+        oof_raw_probs=winner_oof_raw,
+        y_train=y_train,
+        n_splits=cv_splits,
+        random_state=RANDOM_STATE,
+    )
+    selected_cal = select_calibration_method(cal_comparison_df)
+    print(f"\n=== [{mode_name}] Calibration Comparison (80% Train OOF) ===")
+    print(cal_comparison_df.to_string(index=False))
+    print(f"[{mode_name}] Selected calibration: {selected_cal}")
+
+    train_oof_probs = oof_probs[selected_cal]
+    train_opt = optimize_threshold(
+        y_true=y_train,
+        y_pred_proba=train_oof_probs,
+        ltv_usd=ltv_train,
+        segments=seg_train,
+        contact_cost=contact_cost_usd,
+        success_rate=success_rate,
+    )
+    optimal_threshold = float(train_opt["optimal_threshold"])
+
+    cv_metrics = _compute_classification_metrics(
+        y_true=y_train,
+        probs=train_oof_probs,
+        threshold=optimal_threshold,
+        ltv_usd=ltv_train,
+        segments=seg_train,
+        contact_cost_usd=contact_cost_usd,
+        success_rate=success_rate,
+    )
+    topk_train_df = evaluate_topk_targeting(
+        y_true=y_train,
+        y_pred_proba=train_oof_probs,
+        ltv_usd=ltv_train,
+        segments=seg_train,
+        k_fractions=DEFAULT_TOPK_FRACTIONS,
+        contact_cost=contact_cost_usd,
+        success_rate=success_rate,
+    )
+    persuadables_train_df = evaluate_persuadables_targeting(
+        y_true=y_train,
+        y_pred_proba=train_oof_probs,
+        ltv_usd=ltv_train,
+        segments=seg_train,
+        contact_cost=contact_cost_usd,
+        success_rate=success_rate,
+        lower_prob=PERSUADABLE_LOWER_PROB,
+        upper_prob=PERSUADABLE_UPPER_PROB,
+    )
+
+    # 4. Fit frozen final preprocessor (with y_train for TargetEncoder!) & model on 80% train
+    preprocessor = build_preprocessor(
+        X_train,
+        service_area_top_n=SERVICE_AREA_TOP_N,
+        scale_numeric=False,
+        target_encoder_cv=min(TARGET_ENCODER_CV_SPLITS, cv_splits),
+        random_state=RANDOM_STATE,
+    )
+    X_train_proc = preprocessor.fit_transform(X_train, y_train)
+    X_test_proc = preprocessor.transform(X_test)
+
+    spw_train = float((y_train == 0).sum()) / float(max((y_train == 1).sum(), 1))
+    base_estimator = estimator_factory(spw_train)
+    if selected_cal == "uncalibrated":
+        final_model = base_estimator.fit(X_train_proc, y_train)
+    else:
+        final_model = CalibratedClassifierCV(
+            estimator=base_estimator,
+            method=selected_cal,
+            cv=cv_splits,
+        ).fit(X_train_proc, y_train)
+
+    # 5. Single frozen evaluation on 20% held-out test set
+    test_probs = final_model.predict_proba(X_test_proc)[:, 1]
+    test_metrics = _compute_classification_metrics(
+        y_true=y_test,
+        probs=test_probs,
+        threshold=optimal_threshold,
+        ltv_usd=ltv_test,
+        segments=seg_test,
+        contact_cost_usd=contact_cost_usd,
+        success_rate=success_rate,
+    )
+    topk_test_df = evaluate_topk_targeting(
+        y_true=y_test,
+        y_pred_proba=test_probs,
+        ltv_usd=ltv_test,
+        segments=seg_test,
+        k_fractions=DEFAULT_TOPK_FRACTIONS,
+        contact_cost=contact_cost_usd,
+        success_rate=success_rate,
+    )
+    persuadables_test_df = evaluate_persuadables_targeting(
+        y_true=y_test,
+        y_pred_proba=test_probs,
+        ltv_usd=ltv_test,
+        segments=seg_test,
+        contact_cost=contact_cost_usd,
+        success_rate=success_rate,
+        lower_prob=PERSUADABLE_LOWER_PROB,
+        upper_prob=PERSUADABLE_UPPER_PROB,
+    )
+
+    print(f"\n=== [{mode_name}] 20% Holdout Test Metrics ({selected_model_name}, {selected_cal}) ===")
+    print(json.dumps(test_metrics, indent=2))
+    print(f"\n=== [{mode_name}] Top-K% Budget-Capped Evaluation (20% Holdout Test, USD) ===")
+    print(topk_test_df.to_string(index=False))
+    print(f"\n=== [{mode_name}] Persuadables Uplift Targeting vs Blanket (20% Holdout Test, USD) ===")
+    print(persuadables_test_df.to_string(index=False))
+
+    # 6. Global SHAP summary & training reference drift profile
+    shap_top_df = compute_shap_summary(
+        fitted_model=final_model,
+        preprocessor=preprocessor,
+        X_sample=X_train,
+        top_n=10,
+        max_rows=min(1500, len(X_train)),
+        random_state=RANDOM_STATE,
+    )
+    print(f"\n=== [{mode_name}] Top-10 Global SHAP Features ===")
+    print(shap_top_df.to_string(index=False))
+
+    reference_profile = build_reference_profile(
+        X_train_raw=X_train,
+        train_probs=train_oof_probs,
+        n_bins=DRIFT_N_BINS,
+        service_area_top_n=SERVICE_AREA_TOP_N,
+    )
+
+    mode_bundle = {
+        "mode": mode_name,
+        "model_name": selected_model_name,
+        "model": final_model,
+        "preprocessor": preprocessor,
+        "feature_columns": X_train.columns.tolist(),
+        "n_transformed_features": int(X_train_proc.shape[1]),
+        "include_retention_features": include_retention_features,
+        "contact_cost_usd": float(contact_cost_usd),
+        "success_rate": float(success_rate),
+        "calibration_method": selected_cal,
+        "best_params": best_xgb_params,
+        "lgb_params": lgb_params,
+        "cat_params": cat_params,
+        "recommended_topk": RECOMMENDED_TOPK,
+        "optimal_threshold": optimal_threshold,
+        "cv_metrics": cv_metrics,
+        "test_metrics": test_metrics,
+        "model_comparison": model_comparison_df.to_dict(orient="records"),
+        "topk_test_summary": topk_test_df.to_dict(orient="records"),
+        "persuadables_test_summary": persuadables_test_df.to_dict(orient="records"),
+        "shap_top_features": shap_top_df.to_dict(orient="records"),
+        "reference_profile": reference_profile,
+    }
+
+    mode_metadata = {
+        "mode": mode_name,
+        "model_name": selected_model_name,
+        "include_retention_features": include_retention_features,
+        "contact_cost_usd": float(contact_cost_usd),
+        "success_rate": float(success_rate),
+        "n_raw_features": int(X_train.shape[1]),
+        "n_transformed_features": int(X_train_proc.shape[1]),
+        "optuna_n_trials": int(n_trials),
+        "optuna_best_cv_roc_auc": best_optuna_auc,
+        "best_params": best_xgb_params,
+        "model_comparison": model_comparison_df.to_dict(orient="records"),
+        "calibration_comparison": cal_comparison_df.to_dict(orient="records"),
+        "calibration_method": selected_cal,
+        "recommended_topk": RECOMMENDED_TOPK,
+        "optimal_threshold": optimal_threshold,
+        "cv_metrics": cv_metrics,
+        "test_metrics": test_metrics,
+        "topk_train_oof_summary": topk_train_df.to_dict(orient="records"),
+        "topk_test_summary": topk_test_df.to_dict(orient="records"),
+        "persuadables_train_oof_summary": persuadables_train_df.to_dict(orient="records"),
+        "persuadables_test_summary": persuadables_test_df.to_dict(orient="records"),
+        "shap_top_features": shap_top_df.to_dict(orient="records"),
+    }
+
+    return {
+        "bundle": mode_bundle,
+        "metadata": mode_metadata,
+        "y_train": y_train,
+        "y_test": y_test,
+        "oof_probs": oof_probs,
+        "cal_comparison_df": cal_comparison_df,
+        "train_sweep_df": train_opt["sweep_df"],
+        "test_probs": test_probs,
+        "shap_top_df": shap_top_df,
+        "topk_test_df": topk_test_df,
+        "persuadables_test_df": persuadables_test_df,
+    }
 
 
 def run_training_pipeline(
@@ -417,7 +892,7 @@ def run_training_pipeline(
     figures_dir: Path = FIGURES_DIR,
     max_rows: int | None = None,
 ) -> dict[str, Any]:
-    """Execute the full unbiased Step 3 training, tuning, calibration, SHAP, and artifact export pipeline."""
+    """Execute dual-mode (proactive + reactive) Cell2Cell training, ensemble comparison, and export."""
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     figures_dir.mkdir(parents=True, exist_ok=True)
 
@@ -427,10 +902,6 @@ def run_training_pipeline(
         df = df.reset_index(drop=True)
 
     y_all = df["Churn"].to_numpy(dtype=int)
-    ltv_all = df["LTV"].to_numpy(dtype=float)
-    seg_all = df["customer_segment"]
-    X_all = prepare_feature_matrix(df, include_retention_features=False)
-
     idx_all = np.arange(len(df))
     train_idx, test_idx = train_test_split(
         idx_all,
@@ -438,193 +909,91 @@ def run_training_pipeline(
         stratify=y_all,
         random_state=RANDOM_STATE,
     )
+    print(
+        f"Shared split: train={len(train_idx):,} ({y_all[train_idx].mean():.2%} churn) | "
+        f"test={len(test_idx):,} ({y_all[test_idx].mean():.2%} churn)"
+    )
 
-    X_train, y_train = X_all.iloc[train_idx].reset_index(drop=True), y_all[train_idx]
-    X_test, y_test = X_all.iloc[test_idx].reset_index(drop=True), y_all[test_idx]
-    ltv_train, ltv_test = ltv_all[train_idx], ltv_all[test_idx]
-    seg_train = seg_all.iloc[train_idx].reset_index(drop=True)
-    seg_test = seg_all.iloc[test_idx].reset_index(drop=True)
-
-    print(f"Dataset split: train={len(X_train):,} ({y_train.mean():.2%} churn) | test={len(X_test):,} ({y_test.mean():.2%} churn)")
-
-    # 1. Optuna hyperparameter search strictly on 80% train
-    best_params, best_optuna_auc = tune_xgboost_optuna(
-        X_train=X_train,
-        y_train=y_train,
+    proactive_res = _train_single_mode(
+        df=df,
+        train_idx=train_idx,
+        test_idx=test_idx,
+        mode_name="proactive",
+        include_retention_features=False,
+        contact_cost_usd=CONTACT_COST_USD,
+        success_rate=PROACTIVE_OFFER_SUCCESS_RATE,
         n_trials=n_trials,
-        n_splits=cv_splits,
-        random_state=RANDOM_STATE,
+        cv_splits=cv_splits,
     )
-    print(f"\nOptuna Best ROC-AUC (5-fold Train CV): {best_optuna_auc:.5f}")
-    print(f"Best Params: {best_params}")
-
-    # 2. 3-way calibration comparison on 80% train
-    cal_comparison_df, oof_probs = compare_calibrations_cv(
-        X_train=X_train,
-        y_train=y_train,
-        best_params=best_params,
-        n_splits=cv_splits,
-        random_state=RANDOM_STATE,
-    )
-    selected_cal = select_calibration_method(cal_comparison_df)
-    print("\n=== Calibration Comparison (80% Train 5-Fold OOF) ===")
-    print(cal_comparison_df.to_string(index=False))
-    print(f"Selected calibration method: {selected_cal}")
-
-    train_oof_probs = oof_probs[selected_cal]
-    train_opt = optimize_threshold(
-        y_true=y_train,
-        y_pred_proba=train_oof_probs,
-        ltv=ltv_train,
-        segments=seg_train,
-        contact_cost=CONTACT_COST_INR,
-        success_rate=OFFER_SUCCESS_RATE,
-    )
-    optimal_threshold = float(train_opt["optimal_threshold"])
-
-    cv_metrics = _compute_classification_metrics(
-        y_true=y_train,
-        probs=train_oof_probs,
-        threshold=optimal_threshold,
-        ltv=ltv_train,
-        segments=seg_train,
-    )
-    topk_train_df = evaluate_topk_targeting(
-        y_true=y_train,
-        y_pred_proba=train_oof_probs,
-        ltv=ltv_train,
-        segments=seg_train,
-        k_fractions=DEFAULT_TOPK_FRACTIONS,
-        contact_cost=CONTACT_COST_INR,
-        success_rate=OFFER_SUCCESS_RATE,
+    reactive_res = _train_single_mode(
+        df=df,
+        train_idx=train_idx,
+        test_idx=test_idx,
+        mode_name="reactive",
+        include_retention_features=True,
+        contact_cost_usd=REACTIVE_CONTACT_COST_USD,
+        success_rate=REACTIVE_OFFER_SUCCESS_RATE,
+        n_trials=n_trials,
+        cv_splits=cv_splits,
     )
 
-    # 3. Fit frozen final preprocessor & model on full 80% train
-    preprocessor = build_preprocessor(X_train, service_area_top_n=SERVICE_AREA_TOP_N, scale_numeric=False)
-    X_train_proc = preprocessor.fit_transform(X_train)
-    X_test_proc = preprocessor.transform(X_test)
-
-    spw_train = float((y_train == 0).sum()) / float(max((y_train == 1).sum(), 1))
-    base_estimator = _make_xgb_estimator(best_params, scale_pos_weight=spw_train, random_state=RANDOM_STATE)
-    if selected_cal == "uncalibrated":
-        final_model = base_estimator.fit(X_train_proc, y_train)
-    else:
-        final_model = CalibratedClassifierCV(
-            estimator=base_estimator,
-            method=selected_cal,
-            cv=cv_splits,
-        ).fit(X_train_proc, y_train)
-
-    # 4. Single frozen evaluation on 20% held-out test set
-    test_probs = final_model.predict_proba(X_test_proc)[:, 1]
-    test_metrics = _compute_classification_metrics(
-        y_true=y_test,
-        probs=test_probs,
-        threshold=optimal_threshold,
-        ltv=ltv_test,
-        segments=seg_test,
+    _plot_feature_importance(
+        proactive_res["shap_top_df"],
+        proactive_res["bundle"]["model_name"],
+        figures_dir / "feature_importance.png",
     )
-    topk_test_df = evaluate_topk_targeting(
-        y_true=y_test,
-        y_pred_proba=test_probs,
-        ltv=ltv_test,
-        segments=seg_test,
-        k_fractions=DEFAULT_TOPK_FRACTIONS,
-        contact_cost=CONTACT_COST_INR,
-        success_rate=OFFER_SUCCESS_RATE,
-    )
-
-    print("\n=== 20% Holdout Test Metrics ===")
-    print(json.dumps(test_metrics, indent=2))
-    print("\n=== Top-K% Budget-Capped Evaluation (20% Holdout Test) ===")
-    print(topk_test_df.to_string(index=False))
-
-    # 5. Global SHAP summary & training reference drift profile
-    shap_top_df = compute_shap_summary(
-        fitted_model=final_model,
-        preprocessor=preprocessor,
-        X_sample=X_train,
-        top_n=10,
-        max_rows=min(2000, len(X_train)),
-        random_state=RANDOM_STATE,
-    )
-    print("\n=== Top-10 Global SHAP Features ===")
-    print(shap_top_df.to_string(index=False))
-
-    reference_profile = build_reference_profile(
-        X_train_raw=X_train,
-        train_probs=train_oof_probs,
-        n_bins=DRIFT_N_BINS,
-        service_area_top_n=SERVICE_AREA_TOP_N,
-    )
-
-    # 6. Export figures
-    _plot_feature_importance(shap_top_df, figures_dir / "feature_importance.png")
     _plot_threshold_and_profit_curve(
-        train_sweep_df=train_opt["sweep_df"],
-        topk_test_df=topk_test_df,
-        optimal_threshold=optimal_threshold,
+        train_sweep_df=proactive_res["train_sweep_df"],
+        topk_test_df=proactive_res["topk_test_df"],
+        optimal_threshold=proactive_res["bundle"]["optimal_threshold"],
         output_path=figures_dir / "threshold_and_profit_curve.png",
     )
     _plot_calibration_curve(
-        y_train=y_train,
-        oof_probs=oof_probs,
-        comparison_df=cal_comparison_df,
-        y_test=y_test,
-        test_probs=test_probs,
-        selected_method=selected_cal,
+        y_train=proactive_res["y_train"],
+        oof_probs=proactive_res["oof_probs"],
+        comparison_df=proactive_res["cal_comparison_df"],
+        y_test=proactive_res["y_test"],
+        test_probs=proactive_res["test_probs"],
+        selected_method=proactive_res["bundle"]["calibration_method"],
         output_path=figures_dir / "calibration_curve.png",
     )
+    _plot_proactive_vs_reactive(
+        proactive_res=proactive_res,
+        reactive_res=reactive_res,
+        output_path=figures_dir / "proactive_vs_reactive.png",
+    )
 
-    # 7. Save model bundle & metadata JSON
-    topk_test_records = topk_test_df.to_dict(orient="records")
-    topk_train_records = topk_train_df.to_dict(orient="records")
-    shap_records = shap_top_df.to_dict(orient="records")
-
-    bundle = {
-        "model": final_model,
-        "preprocessor": preprocessor,
-        "feature_columns": X_train.columns.tolist(),
-        "include_retention_features": False,
-        "calibration_method": selected_cal,
-        "best_params": best_params,
-        "recommended_topk": RECOMMENDED_TOPK,
-        "optimal_threshold": optimal_threshold,
-        "cv_metrics": cv_metrics,
-        "test_metrics": test_metrics,
-        "topk_test_summary": topk_test_records,
-        "shap_top_features": shap_records,
-        "reference_profile": reference_profile,
+    pro_bundle = proactive_res["bundle"]
+    unified_bundle = {
+        **pro_bundle,
+        "currency": CURRENCY_CODE,
+        "default_mode": "proactive",
+        "modes": {
+            "proactive": pro_bundle,
+            "reactive": reactive_res["bundle"],
+        },
     }
-    joblib.dump(bundle, artifacts_dir / "churn_model.joblib")
+    joblib.dump(unified_bundle, artifacts_dir / "churn_model.joblib")
 
     metadata = {
         "dataset_path": str(data_path),
+        "currency": CURRENCY_CODE,
+        "default_mode": "proactive",
         "n_total": int(len(df)),
-        "n_train": int(len(X_train)),
-        "n_test": int(len(X_test)),
-        "train_churn_rate": float(y_train.mean()),
-        "test_churn_rate": float(y_test.mean()),
-        "n_raw_features": int(X_train.shape[1]),
-        "n_transformed_features": int(X_train_proc.shape[1]),
-        "include_retention_features": False,
-        "optuna_n_trials": int(n_trials),
-        "optuna_best_cv_roc_auc": best_optuna_auc,
-        "best_params": best_params,
-        "calibration_comparison": cal_comparison_df.to_dict(orient="records"),
-        "calibration_method": selected_cal,
-        "recommended_topk": RECOMMENDED_TOPK,
-        "optimal_threshold": optimal_threshold,
-        "cv_metrics": cv_metrics,
-        "test_metrics": test_metrics,
-        "topk_train_oof_summary": topk_train_records,
-        "topk_test_summary": topk_test_records,
-        "shap_top_features": shap_records,
+        "n_train": int(len(train_idx)),
+        "n_test": int(len(test_idx)),
+        "train_churn_rate": float(y_all[train_idx].mean()),
+        "test_churn_rate": float(y_all[test_idx].mean()),
+        **proactive_res["metadata"],
+        "modes": {
+            "proactive": proactive_res["metadata"],
+            "reactive": reactive_res["metadata"],
+        },
     }
     with open(artifacts_dir / "training_metadata.json", "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
 
-    return bundle
+    return unified_bundle
 
 
 if __name__ == "__main__":

@@ -18,7 +18,6 @@ try:
         ROOT_DIR,
         SEGMENT_BINS,
         SEGMENT_LABELS,
-        USD_TO_INR,
         VALID_CHURN_VALUES,
     )
 except ImportError:  # When backend/ is directly on sys.path
@@ -33,7 +32,6 @@ except ImportError:  # When backend/ is directly on sys.path
         ROOT_DIR,
         SEGMENT_BINS,
         SEGMENT_LABELS,
-        USD_TO_INR,
         VALID_CHURN_VALUES,
     )
 
@@ -174,14 +172,19 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
 
     monthly_rev = _get_numeric_col(df, "MonthlyRevenue")
+    total_recurring = _get_numeric_col(df, "TotalRecurringCharge")
     months_in_service = _get_numeric_col(df, "MonthsInService")
     care_calls = _get_numeric_col(df, "CustomerCareCalls")
     monthly_minutes = _get_numeric_col(df, "MonthlyMinutes")
     dropped_blocked = _get_numeric_col(df, "DroppedBlockedCalls")
     equipment_days = _get_numeric_col(df, "CurrentEquipmentDays")
+    inbound_calls = _get_numeric_col(df, "InboundCalls")
+    outbound_calls = _get_numeric_col(df, "OutboundCalls")
+    peak_calls = _get_numeric_col(df, "PeakCallsInOut")
+    offpeak_calls = _get_numeric_col(df, "OffPeakCallsInOut")
 
-    # Gross revenue LTV and margin-adjusted LTV in INR
-    df["LTV_gross"] = monthly_rev * CUSTOMER_LTV_MONTHS * USD_TO_INR
+    # Gross revenue LTV and margin-adjusted LTV in USD
+    df["LTV_gross"] = monthly_rev * CUSTOMER_LTV_MONTHS
     df["LTV"] = df["LTV_gross"] * GROSS_MARGIN
 
     # Open-ended bins handle negative adjustments and high-revenue (>200 USD) customers
@@ -197,6 +200,13 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     df["revenue_per_minute"] = _safe_divide(monthly_rev, monthly_minutes)
     df["equipment_age_years"] = equipment_days.clip(lower=0) / 365.25
     df["is_new_customer"] = (months_in_service < 12).astype("Int64").where(months_in_service.notna(), pd.NA)
+
+    # Richer behavioral & billing shock ratios (preserve NaNs for in-pipeline imputation)
+    df["recurring_vs_total_rev"] = monthly_rev - total_recurring
+    df["inbound_outbound_ratio"] = _safe_divide(inbound_calls, outbound_calls + 1.0)
+    df["peak_offpeak_ratio"] = _safe_divide(peak_calls, offpeak_calls + 1.0)
+    df["equipment_to_tenure_ratio"] = equipment_days.clip(lower=0) / (months_in_service.clip(lower=1) * 30.0)
+    df["calls_per_minute"] = _safe_divide(inbound_calls + outbound_calls, monthly_minutes)
 
     if "OverageMinutes" in df.columns:
         overage = pd.to_numeric(df["OverageMinutes"], errors="coerce")
@@ -386,6 +396,12 @@ def prepare_inference_df(
             "is_new_customer",
             "overage_ratio",
             "has_handset_price",
+            "made_retention_call",
+            "recurring_vs_total_rev",
+            "inbound_outbound_ratio",
+            "peak_offpeak_ratio",
+            "equipment_to_tenure_ratio",
+            "calls_per_minute",
         }:
             aligned[col] = pd.to_numeric(aligned[col], errors="coerce").astype("float64")
         else:

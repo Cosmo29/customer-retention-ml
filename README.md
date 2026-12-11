@@ -1,543 +1,144 @@
-# Customer Retention ML
+# Cell2Cell Customer Retention & Drift Platform
 
-> Business-optimized churn prediction with cost-sensitive learning and ROI focus
-
-![Python](https://img.shields.io/badge/Python-3.10+-blue)
-![ML](https://img.shields.io/badge/ML-XGBoost-orange)
-![AUC](https://img.shields.io/badge/AUC--ROC-0.84-brightgreen)
-![Recall](https://img.shields.io/badge/Recall-98.4%25-success)
+Business-optimized telecom churn prediction, **Persuadables-band uplift targeting with capacity caps & A/B holdouts**, **fast cached SHAP explainability**, **dual-mode (Proactive / Reactive) `BlendedGBDT` scoring**, **SQLite + PSI/KS/TVD causal drift monitoring**, and **automated champion/challenger retraining** built on the Cell2Cell dataset (`51,047` subscribers, USD unit economics).
 
 ---
 
-## Overview
+## Key Capabilities
 
-Machine learning system for predicting customer churn with a **business-first approach**. Goes beyond standard churn models by optimizing for **cost** (Rs) instead of just accuracy (%), featuring threshold tuning, customer segmentation, and ROI calculations.
-
-*Note: Business impact figures in this README include both test-set validated results (1,409 customers) and illustrative company-scale projections (50,000 customers). These are clearly distinguished in each section.*
-
----
-
-## Key Features
-
-- **💰 Business-Optimized:** Cost-sensitive threshold (0.20 vs 0.5 default) prioritizes catching churners
-- **📊 Solid Performance:** 49.5% accuracy, 0.841 AUC-ROC, 98.4% recall at optimized threshold (62.7% accuracy & 93.6% recall at baseline)
-- **⚖️ Balanced Learning:** SMOTE oversampling handles 73-27 class imbalance
-- **🎯 Customer Segmentation:** High/medium/low value tiering with targeted strategies
-- **💵 ROI Calculator:** Real-time expected value and retention cost analysis
-- **🔍 Explainable:** Feature importance shows top churn drivers
+- **Leakage-Free Feature & Encoding Pipeline:** Coerces `"Unknown"` `HandsetPrice` (`56.78%` of rows) to `NaN` with zero pre-split imputation, adds 5 behavioral interaction features (`recurring_vs_total_rev`, `inbound_outbound_ratio`, `peak_offpeak_ratio`, `equipment_to_tenure_ratio`, `calls_per_minute`), applies in-fold `SimpleImputer(strategy="median", add_indicator=True)`, and combines `ServiceAreaEncoder` (frequency + missing flag + Top-20 OHE) with leak-free in-fold `sklearn.preprocessing.TargetEncoder` (`ServiceArea_target_enc`) across `747` service areas.
+- **Blended GBDT Ensemble & Calibration:** Compares Optuna-tuned `XGBoost`, `LightGBM`, `CatBoost`, and `BlendedGBDT` (`XGBoost + LightGBM + CatBoost`) in 5-fold CV, wrapping the winning `BlendedGBDT` with 5-fold Platt (`sigmoid`) calibration.
+- **Fast Single-Fold Cached SHAP:** Uses `TreeExplainer` with in-memory caching and `fast_single_fold=True` (fold-0 `XGBoost + LightGBM + CatBoost` explainers warmed on FastAPI and Streamlit startup) for `~300ms` warm single-customer Top-5 SHAP drivers (`~32x` faster than uncached full-ensemble SHAP).
+- **Dual Operational Modes (`proactive` vs. `reactive`):**
+  - **Proactive Outbound (`$2.00` contact, `25%` save rate):** Excludes post-retention-call features (`RetentionCalls`, `RetentionOffersAccepted`, `MadeCallToRetentionTeam`) to prevent target leakage in outbound campaigns.
+  - **Reactive Save Desk (`$5.00` agent cost, `35%` save rate):** Incorporates inbound retention-call history for live save-desk triage.
+- **US Telecom Unit Economics (USD):** `12`-month LTV at `50%` service gross margin (`GROSS_MARGIN = 0.50`) with segment offer tiers (`3%` Low-Value `<= $50`, `4%` Medium-Value `$50–$80`, `5%` High-Value `> $80`).
+- **Persuadables Targeting, Capacity Cap & Deterministic A/B Holdout:** Targets `PERSUADABLE` subscribers (`0.30 <= p <= 0.75`, `+EV`) while skipping `SURE_THING` (`< 0.30`) and `LOST_CAUSE` (`> 0.75`), supports `max_targets` monthly budget caps ranked by expected net profit, and assigns deterministic SHA-256 `CONTROL_NO_OFFER` vs. `TREATMENT` holdouts (`$0` spend on controls) for causal uplift measurement.
+- **Production Telemetry, Causal Drift & Promotion Gate:** SQLite `PredictionStore` logs predictions, uplift quadrants, `treatment_group`, and delayed outcomes; `compute_drift_report` tracks numeric PSI/KS, categorical PSI/TVD, prediction shift, realized USD ROI, and `ab_causal_uplift`; `scripts/retrain_if_drifted.py` automates drift-triggered champion/challenger non-regression promotion.
 
 ---
 
-## Tech Stack
+## Holdout Test Results (`n = 10,210`, 20% Stratified Split)
 
-**Machine Learning:**
-- XGBoost (gradient boosted decision trees)
-- scikit-learn (preprocessing, metrics)
-- imbalanced-learn (SMOTE)
-- NumPy, Pandas
+Shared split across both modes: `40,837` train (`28.82%` churn) / `10,210` held-out test (`28.81%` churn).
 
-**Frontend:**
-- Streamlit (interactive dashboard)
+### Model Discrimination & Calibration
 
-**API:**
-- FastAPI (REST endpoints)
+| Mode | Model Family | Features (`Raw -> Proc`) | Calibration | 5-Fold CV ROC-AUC | Test ROC-AUC | Test PR-AUC | Test Brier |
+|---|---|---|---|---:|---:|---:|---:|
+| **Proactive Outbound** | `BlendedGBDT` | `65 -> 143` | `sigmoid` | `0.6847` | **0.6835** | **0.4614** | **0.1871** |
+| **Reactive Save Desk** | `BlendedGBDT` | `69 -> 148` | `sigmoid` | `0.6868` | **0.6862** | **0.4645** | **0.1866** |
 
-**Visualization:**
-- Matplotlib, Seaborn
+### Targeting Strategy Comparison (USD)
 
-**Data:**
-- Telco Customer Churn Dataset (IBM/Kaggle, 7,043 customers, 21 features)
+| Mode | Strategy | Customers Targeted | Recall | Precision | Lift | Spend ($) | Expected Net Profit ($) | ROI |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Proactive | **Persuadables (+EV in 0.30–0.75)** | `4,561` (`44.7%`) | `62.95%` | `40.61%` | `1.41x` | `$69,408` | **`$80,980`** | **`1.17x`** |
+| Proactive | **Top-30% Risk Ranking** | `3,063` (`30.0%`) | `47.14%` | `45.28%` | `1.57x` | `$46,262` | **`$63,991`** | **`1.38x`** |
+| Proactive | Blanket Treat-All (`100%`) | `10,210` (`100%`) | `100.00%` | `28.81%` | `1.00x` | `$166,566` | `$83,443` | `0.50x` |
+| Reactive | **Persuadables (+EV in 0.30–0.75)** | `4,480` (`43.9%`) | `61.96%` | `40.69%` | `1.41x` | `$82,179` | **`$126,487`** | **`1.54x`** |
+| Reactive | **Top-30% Risk Ranking** | `3,063` (`30.0%`) | `47.59%` | `45.71%` | `1.59x` | `$55,539` | **`$101,838`** | **`1.83x`** |
+| Reactive | Blanket Treat-All (`100%`) | `10,210` (`100%`) | `100.00%` | `28.81%` | `1.00x` | `$197,196` | `$152,816` | `0.77x` |
 
----
+### Top Global SHAP Churn Drivers (Proactive)
 
-## Quick Start
-
-### Installation
-
-```bash
-# Clone repository
-git clone https://github.com/yourusername/customer-retention-ml.git
-cd customer-retention-ml
-
-# Create virtual environment
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
-```
-
-### Training
-
-```bash
-# Train the model (takes ~30 seconds)
-python scripts/train.py
-
-# Expected output:
-# ✓ Best Model: XGBoost
-# ✓ Accuracy: 49.5% (at optimal threshold)
-# ✓ AUC-ROC: 0.84
-# ✓ Recall: 98.4% (at optimal threshold)
-# ✓ Optimal Threshold: 0.20
-# ✓ Saved: artifacts/churn_model.joblib
-```
-
-### Running the Dashboard
-
-```bash
-# Start Streamlit app
-streamlit run frontend/app.py
-
-# App available at http://localhost:8501
-```
-
-### Running the API
-
-```bash
-# Start FastAPI server
-uvicorn backend.api:app --reload
-
-# API available at http://localhost:8000
-# Docs at http://localhost:8000/docs
-```
-
----
-
-## Usage Examples
-
-### Predict Churn for Customer
-
-```python
-import joblib
-import pandas as pd
-
-# Load model
-bundle = joblib.load('artifacts/churn_model.joblib')
-model = bundle['model']
-scaler = bundle['scaler']
-threshold = bundle['threshold']  # 0.20 (optimized)
-
-# Customer data
-customer = {
-    'tenure': 4,
-    'MonthlyCharges': 70.0, # Kaggle dataset MonthlyCharges (in USD)
-    'Contract': 'Month-to-month',
-    'InternetService': 'Fiber optic',
-    'PaymentMethod': 'Electronic check'
-    # ... other features
-}
-
-# Convert features to matching representation (USD -> INR)
-MonthlyCharges_INR = customer['MonthlyCharges'] * 83
-
-# Predict
-churn_prob = model.predict_proba(X_scaled)[0, 1]
-will_churn = churn_prob >= threshold  # 0.20, not 0.5
-
-# Business metrics
-ltv = MonthlyCharges_INR * 12  # Rs 69,720
-retention_cost = 500
-expected_roi = (ltv * 0.4) / retention_cost  # 55.7x
-worth_retaining = expected_roi > 3  # True
-```
+1. `MonthsInService` (`0.1748`)
+2. `CurrentEquipmentDays` (`0.1646`)
+3. `PercChangeMinutes` (`0.1521`)
+4. `MonthlyMinutes` (`0.0848`)
+5. `UniqueSubs` (`0.0841`)
+6. `equipment_to_tenure_ratio` (`0.0806`)
+7. `drop_block_rate` (`0.0684`)
+8. `CreditRating_5-Low` (`0.0642`)
+9. `equipment_age_years` (`0.0639`)
+10. `AgeHH1` (`0.0607`)
 
 ---
 
 ## Project Structure
 
-```mermaid
-graph TD
-    A[customer-retention-ml] --> B[backend/]
-    A --> C[frontend/]
-    A --> D[scripts/]
-    A --> E[data/]
-    A --> F[artifacts/]
-    
-    B --> B1["core/<br/>data_loader.py<br/>Feature engineering"]
-    B --> B2["models/<br/>classifier.py<br/>XGBoost + SMOTE"]
-    B --> B3["utils/<br/>business_metrics.py<br/>ROI, LTV, strategies"]
-    B --> B4["api.py<br/>FastAPI endpoints"]
-    
-    C --> C1["app.py<br/>Streamlit ROI Dashboard"]
-    
-    D --> D1["train.py<br/>8-step pipeline"]
-    
-    E --> E1["Telco-Customer-Churn.csv<br/>7,043 customers"]
-    
-    F --> F1["churn_model.joblib<br/>Trained XGBoost"]
-    
-    style B fill:#ffe6e6
-    style C fill:#e6f3ff
-    style D fill:#fff4e6
-    style E fill:#f0e6ff
-    style F fill:#e6ffe6
-```
-
-**Directory Details:**
-- **backend/**: ML pipeline, business logic, feature engineering, FastAPI
-- **frontend/**: ROI calculator dashboard
-- **scripts/**: Training with 8-step pipeline
-- **data/**: Telco churn dataset
-- **artifacts/**: Saved models (gitignored)
-
----
-
-## Model Details
-
-### Architecture
-
-```mermaid
-graph TB
-    A["Raw Customer Data<br/>21 features"] --> B[Feature Engineering]
-    B --> B1["LTV Calculation (USD->INR)<br/>MonthlyCharges × 12 × 83"]
-    B --> B2["Customer Segmentation<br/>High/Med/Low value"]
-    B --> B3["Tenure Binning<br/>0-6m, 6-24m, 24m+"]
-    
-    B1 & B2 & B3 --> C[Preprocessing]
-    C --> C1["One-Hot Encoding<br/>Contract, Payment, etc."]
-    C --> C2["Standard Scaling<br/>Numeric features"]
-    
-    C1 & C2 --> D["SMOTE Oversampling<br/>73-27 → 50-50 balance"]
-    D --> E["XGBoost Classifier<br/>Hyperparameter tuned"]
-    E --> F["Threshold Optimization<br/>0.20 vs 0.5 default"]
-    F --> G["Churn Prediction<br/>+ ROI Calculation"]
-    
-    G --> H{"ROI > 3x?"}
-    H -->|Yes| I[Send Retention Offer]
-    H -->|No| J[No Action]
-    
-    style A fill:#e1f5ff
-    style D fill:#fff3cd
-    style F fill:#ffeaa7
-    style G fill:#d4edda
-    style I fill:#c3e6cb
-    style J fill:#f8d7da
-```
-
-**Key Innovation:** Cost-sensitive threshold (0.20) minimizes business loss, not just maximizes accuracy.
-
-### Performance Metrics (Optimized Threshold @ 0.20)
-
-| Metric | Value |
-|--------|-------|
-| **Accuracy** | 49.5% |
-| **Precision** | 34.3% |
-| **Recall** | 98.4% |
-| **F1-Score** | 50.8% |
-| **AUC-ROC** | 0.841 |
-| **Optimal Threshold** | 0.20 (vs 0.5 default) |
-| **Test Set Size** | 1,409 customers |
-
-### Models Compared
-
-| Model | Accuracy | Recall | AUC-ROC |
-|-------|----------|--------|---------|
-| LogisticRegression | 75.6% | 71.4% | 0.831 |
-| RandomForest | 76.7% | 76.5% | 0.840 |
-| **XGBoost** ✅ | **62.7%** | **93.6%** | **0.841** |
-
-XGBoost was selected as the best model because it achieved the highest business-weighted score (weighted 70% recall / 30% AUC-ROC). This selection aligns with business value because missing a churner costs 36x more than a false alarm.
-
-### Top Churn Predictors (XGBoost)
-
-1. **Month-to-month contract** — 35.3% feature importance
-2. **Two-year contract** — 13.4% feature importance
-3. **One-year contract** — 6.6% feature importance
-4. **Streaming movies** — 4.9% feature importance
-5. **Fiber optic internet** — 4.8% feature importance
-6. **Electronic check payment** — 3.6% feature importance
-7. **is_new_customer** — 2.9% feature importance
-8. **No phone service** — 2.4% feature importance
-9. **Paperless billing** — 2.2% feature importance
-10. **Streaming TV** — 2.1% feature importance
-
-**Business Insight:** Month-to-month contracts dominate risk. Actively target month-to-month subscribers with discount incentives to switch to annual contracts.
-
----
-
-## Business Logic
-
-### Customer Lifetime Value (LTV)
-
-```
-LTV = MonthlyCharges × 12 months × 83 (USD to INR conversion)
-
-Example:
-- Kaggle Dataset MonthlyCharges: $70
-- MonthlyCharges (INR) = 70 × 83 = Rs 5,810
-- LTV = Rs 5,810 × 12 = Rs 69,720/year
-```
-
-### ROI Calculation
-
-```
-ROI = (LTV × Success Rate) / Retention Cost
-
-Example:
-- LTV: Rs 64,503 (actual average)
-- Retention offer: Rs 1,103 (weighted average)
-- Success rate: 40%
-- Expected value: Rs 64,503 × 0.4 = Rs 25,801
-- ROI: Rs 25,801 / Rs 1,103 = 23.4x ✅
-
-Decision: Retain if ROI > 3x
-```
-
-### Cost-Sensitive Threshold
-
-**Standard ML:** Maximize accuracy, threshold = 0.5
-
-**Business ML:** Minimize cost
-
-```
-Costs:
-- False Negative (missed churner): Rs 64,503 (customer leaves, lose LTV)
-- False Positive (wasted offer): Rs 1,103 (offer sent)
-
-Default threshold (0.5): Higher cost (misses more churners)
-Optimized threshold (0.20): Minimum business cost (Rs 461,000 on test set)
-```
-
-**Why 0.20?** A missed churner costs roughly 58x more than an average wasted offer (Rs 64,503 vs Rs 1,103). Lowering the threshold to 0.20 catches nearly all churners. The tradeoff is more false positives (wasted offers), but each wasted offer is very cheap compared to losing a customer. The threshold optimizer found 0.20 minimizes total business cost across all possible thresholds.
-
----
-
-## Business Impact
-
-### Test-Set Validation (1,409 customers)
-
-These are the **actual validated results** from the 20% held-out test set:
-
-```
-Test customers: 1,409
-Actual churners: 374
-Predicted churners: 1,074
-Customers retained (at 40% offer acceptance): 147
-```
-
-- **Without Model (Do Nothing):** Lost 374 customers, resulting in a **Rs 2.41 Crore revenue loss**.
-- **With Model (XGBoost @ 0.20 threshold):** Offers sent to 1,074 customers, saving 147 of them. Resulted in a **net savings of Rs 83.0 Lakhs (Rs 8,297,319)**.
-- **ROI:** **7.0x** (Net savings / Rs 1,184,622 offer costs).
-
----
-
-### Illustrative Company-Scale Projection (50,000 customers)
-
-The following is a **projection** showing how the model performs when scaled up to a typical enterprise customer base:
-
-```
-Assume: 50,000 customer base, 27% churn rate = 13,500 churners/year
-Average LTV: Rs 64,503/year (actual average LTV)
-Weighted retention offer cost: Rs 1,103/customer
-Offer acceptance: 40%
-
-Without model:
-  13,500 churners × Rs 64,503 = Rs 87.08 Crore lost
-
-With model (98.4% recall):
-  Predicted churners: ~38,100
-  True churners caught: ~13,284
-  Retention offers sent: 38,100 × Rs 1,103 = Rs 4.20 Crore
-  Customers saved: 13,284 × 40% = 5,313
-  Revenue saved: 5,313 × Rs 64,503 = Rs 34.27 Crore
-
-Net benefit (savings): Rs 30.07 Crore/year
-ROI: ~7.2x
-```
-
-*Note: Annual savings figures are illustrative projections scaled to a 50,000-customer base. Test-set validation (1,409 customers) shows Rs 8,297,319 savings at 7.0x ROI.*
-
----
-
-## Customer Segmentation
-
-| Segment | Monthly Charges | Retention Cost | Strategy |
-|---------|----------------|----------------|----------|
-| **High-Value** | >$80 (Rs 6,640+) | Rs 1,901 (2.5% of avg LTV) | Premium upgrade, dedicated manager |
-| **Medium-Value** | $50-$80 (Rs 4,150-Rs 6,640) | Rs 996 (1.5% of avg LTV) | Contract conversion, service bundle |
-| **Low-Value** | <$50 (under Rs 4,150) | Rs 274 (1% of avg LTV) | Basic discount, self-service |
-
-**Smart routing:** Only send offers to customers with positive ROI.
-
----
-
-## Dashboard Features
-
-**Customer Input Form:**
-- 21 features (tenure, contract, services, charges)
-- Real-time prediction on submit
-
-**Prediction Output:**
-- Churn probability
-- Risk level (HIGH/MEDIUM/LOW)
-- Customer LTV
-- Retention cost by segment
-- Expected ROI
-- Worth retaining decision (ROI > 3x)
-
-**Recommended Actions:**
-- Targeted retention strategies per segment
-- Business impact calculation breakdown
-- Key risk factors highlighted
-
----
-
-## API Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/` | Health check |
-| GET | `/model/info` | Model metrics (accuracy, recall, AUC, threshold) |
-| POST | `/predict` | Predict churn for a customer (JSON input) |
-| GET | `/metrics` | Prediction count and high-risk flag rate |
-
-Interactive docs available at `http://localhost:8000/docs` when server is running.
-
----
-
-## Class Imbalance Handling
-
-**Problem:** Dataset is 73% no-churn, 27% churn (realistic imbalance)
-
-**Solutions Tested:**
-
-1. **SMOTE (Synthetic Minority Oversampling)** ✅ Winner
-   - Creates synthetic churner samples
-   - Balances dataset to 50-50
-   - Result: 93.6% recall with tuned XGBoost
-
-2. **Class Weights**
-   - Penalizes errors on minority class
-   - No synthetic data
-   - Result: Lower recall
-
-3. **Threshold Optimization**
-   - Adjust decision boundary
-   - Complements SMOTE
-   - Optimal threshold: 0.20
-
-**Why SMOTE won:** Better recall + AUC balance = more customers identified for retention.
-
----
-
-## Configuration
-
-Edit `backend/config.py` to customize:
-
-```python
-# Business constants
-CUSTOMER_LTV_MONTHS = 12
-USD_TO_INR = 83
-
-# Retention offer percentages of segment avg LTV
-RETENTION_PCT_LOW = 0.01      # Low-value: 1% of avg LTV
-RETENTION_PCT_MID = 0.015     # Mid-value: 1.5% of avg LTV
-RETENTION_PCT_HIGH = 0.025    # High-value: 2.5% of avg LTV
-
-# Historical acceptance rate from pilot program
-OFFER_SUCCESS_RATE = 0.40
-
-# Customer segmentation thresholds (monthly charges in USD)
-SEGMENT_BINS = [0, 50, 80, 200]
-SEGMENT_LABELS = ['Low-Value', 'Medium-Value', 'High-Value']
+```text
+customer-retention-ml/
+├── .github/workflows/ci.yml       # GitHub Actions pytest CI pipeline (Python 3.11)
+├── Dockerfile                     # Python 3.11-slim + libgomp1 container image
+├── docker-compose.yml             # API (:8000) + Streamlit (:8501) sharing ./artifacts
+├── backend/
+│   ├── config.py                  # USD telecom economics, schema & mode constants
+│   ├── api.py                     # FastAPI dual-mode inference, SHAP, A/B holdout, auth & drift API
+│   ├── core/data_loader.py        # Validation, cleaning, feature engineering, profiling & inference prep
+│   ├── models/classifier.py       # ServiceAreaEncoder, TargetEncoder, BlendedGBDT, cached SHAP, baseline
+│   ├── monitoring/drift.py        # Numeric PSI/KS, categorical PSI/TVD, prediction, ROI & A/B uplift drift
+│   └── utils/
+│       ├── business_metrics.py    # USD ROI, Top-K, Persuadables, capacity cap & deterministic A/B holdout
+│       └── store.py               # SQLite PredictionStore with automatic schema migration
+├── frontend/
+│   └── app.py                     # 3-Tab Streamlit UI (Single+SHAP, Batch Uplift/Cap/A-B, Drift & Causal ROI)
+├── notebooks/
+│   ├── churn_analysis.ipynb       # Executed executive summary notebook
+│   ├── data_preprocessing_walkthrough.ipynb
+│   ├── training_walkthrough.ipynb
+│   └── monitoring_walkthrough.ipynb
+├── scripts/
+│   ├── train.py                   # Dual-mode Optuna + BlendedGBDT + calibration + SHAP + figure pipeline
+│   └── retrain_if_drifted.py      # Drift-triggered champion/challenger retrain & atomic promotion gate
+├── tests/                         # Unit & integration tests (data, metrics, pipeline, train, monitoring, API, gate)
+├── artifacts/                     # churn_model.joblib, training_metadata.json, predictions.db
+└── docs/figures/                  # feature_importance, threshold_and_profit_curve, calibration_curve, proactive_vs_reactive
 ```
 
 ---
 
-## Production Improvements
+## Quick Start & Deployment
 
-**Next Steps:**
+### 1. Environment Setup (Python 3.11 + `uv`)
 
-1. **A/B Testing:** Test retention offers (10% discount vs free upgrade vs contract conversion)
-2. **SHAP Explainability:** Show why each customer flagged ("Month-to-month contract +35.3%, two-year contract +13.4%")
-3. **Drift Monitoring:** Track churn rate changes (27% → 35% = retrain needed)
-4. **Auto-Retraining:** Monthly pipeline on latest customer data
-5. **LTV Calibration:** Calibrate retention costs to match actual customer LTV in production
-6. **Campaign Automation:** Automatically send retention emails to high-risk customers
+```powershell
+uv venv --python 3.11 .venv
+uv pip install -r requirements.txt
+```
 
----
+### 2. Train Dual-Mode Models & Export Artifacts
 
-## Dataset
+```powershell
+.venv\Scripts\python.exe scripts/train.py
+```
 
-**Source:** Telco Customer Churn (IBM/Kaggle)  
-**Size:** 7,043 customers  
-**Features:** 21 (demographics, services, account info)  
-**Target:** Churn (Yes/No, 26.5% churn rate)
+### 3. Run Full Test Suite
 
----
+```powershell
+.venv\Scripts\python.exe -m pytest -v
+```
 
-## Troubleshooting
+### 4. Start Streamlit Dashboard & FastAPI Service
 
-**Model not found?**
+```powershell
+.venv\Scripts\streamlit.exe run frontend/app.py
+.venv\Scripts\uvicorn.exe backend.api:app --reload
+```
+
+Or run both services together via Docker Compose:
+
 ```bash
-python scripts/train.py
+docker compose up --build
 ```
 
-**Dataset missing?**
-```bash
-# Download from Kaggle
-# Or auto-downloads on first train.py run
+### 5. Security & Runtime Environment Variables
+
+- `ALLOWED_ORIGINS` — Comma-separated CORS origins (defaults to `http://localhost:8501,http://127.0.0.1:8501,http://localhost:8000,http://127.0.0.1:8000`).
+- `RETENTION_API_KEY` — Optional shared secret; when set, requires matching `X-API-Key` header on `/predict`, `/predict/batch`, `/outcomes`, `/metrics`, and `/monitoring/drift` (`GET /` remains public for health checks).
+- `PREDICTIONS_DB_PATH` — Optional SQLite database path override (defaults to `artifacts/predictions.db`).
+
+### 6. Automated Drift-Triggered Retraining Gate
+
+```powershell
+.venv\Scripts\python.exe scripts/retrain_if_drifted.py --dry-run
 ```
 
-**ImportError for imbalanced-learn?**
-```bash
-pip install imbalanced-learn==0.11.0
-```
-
-**sklearn version warning?**
-```bash
-# If you see InconsistentVersionWarning, retrain the model:
-python scripts/train.py
-```
-
----
-
-## Production Software Engineering Refactoring
-
-The codebase was refactored to align with production software engineering principles, eliminating boilerplate and introducing clean, human-like structure:
-
-- **⚙️ Configuration Management:** Created [backend/config.py](file:///c:/Users/Vikya/Downloads/project/ml-projects/ml-projects/customer-retention-ml/customer-retention-ml/backend/config.py) to centralize business indicators (LTV duration, currency conversion ratios, segment-specific retention budgets, success rates) and ML settings. This completely removed all magic numbers (e.g. `12`, `83`, `300`, `500`, `1500`, `0.40`).
-- **♻️ DRY (Don't Repeat Yourself) Feature Engineering:** Removed duplicate feature engineering code blocks in `app.py` and `api.py`. They now import and route inputs directly through the single source of truth: `engineer_features()` in `data_loader.py`.
-- **🏷️ Type Hinting & Clean Documentation:** Implemented strong PEP 484 **type hints** across all core module interfaces. Replaced AI boilerplate with natural, human-written docstrings.
-- **💵 Correct Currency Scaling:**
-  - **LTV Calculation Correction:** Fixed an LTV currency scale mismatch inside `business_metrics.py`. Expected LTV now correctly converts USD charges to INR: `ltv = monthly_charges * USD_TO_INR * CUSTOMER_LTV_MONTHS`.
-  - **Streamlit Currency Conversion Fix:** The Streamlit dashboard accepts user inputs in INR (₹) but was passing them directly to the ML model (which expects USD). We introduced an INR-to-USD division step inside `app.py` before model execution and strategy evaluation.
-
----
-
-## Contributing
-
-Contributions welcome! Areas of interest:
-
-- Propensity score calibration
-- Deep learning (LSTM for time-series churn patterns)
-- Multi-channel data (email opens, support calls, app usage)
-- Real-time streaming predictions
-
----
-
-## Roadmap
-
-- [ ] Propensity calibration (XGBoost scores → true probabilities)
-- [ ] Time-series features (login frequency, usage trends)
-- [ ] Multi-modal data (support tickets, NPS scores)
-- [ ] Lookalike modeling (find similar customers to churners)
-- [ ] Survival analysis (time-to-churn prediction)
-
----
-
-## License
-
-MIT License
-
----
-
-## References
-
-- [SMOTE Paper](https://arxiv.org/abs/1106.1813)
-- [Cost-Sensitive Learning](https://www.sciencedirect.com/science/article/abs/pii/S0957417405002708)
-- [XGBoost documentation](https://xgboost.readthedocs.io/)
-
----
-
-**Built with 💰 for data-driven customer retention**
+API endpoints:
+- `GET /` — Public health check, active modes, and cutoffs
+- `GET /model/info?mode=proactive|reactive` — Mode metrics, Top-K & Persuadables tables, SHAP features
+- `POST /predict` — Single-customer churn risk, uplift quadrant, `treatment_group`, USD economics, and Top-5 SHAP drivers
+- `POST /predict/batch` — Vectorized batch scoring with `targeting_mode: "persuadables" | "topk"`, `max_targets`, and `holdout_rate`
+- `POST /outcomes` — Record delayed churn and offer-acceptance ground truth
+- `GET /metrics?mode=proactive|reactive` — SQLite operational, uplift, and A/B treatment metrics
+- `GET /monitoring/drift?mode=proactive|reactive` — PSI/KS/TVD data, score, realized USD ROI, and `ab_causal_uplift` report
