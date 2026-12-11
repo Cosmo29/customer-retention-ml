@@ -11,6 +11,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
 from scripts.retrain_if_drifted import evaluate_promotion_gate, run_retrain_gate
+from scripts.train import run_training_pipeline
 
 
 def _sample_meta(pro_auc=0.68, pro_brier=0.188, pro_roi=1.35, rea_auc=0.685, rea_brier=0.187, rea_roi=1.80) -> dict:
@@ -66,8 +67,19 @@ def test_run_retrain_gate_skips_when_insufficient_data_and_promotes_on_force(tmp
     db_path = tmp_path / "predictions.db"
 
     # Seed an initial champion bundle & very weak baseline metadata so forced challenger passes gate
-    prod_bundle = joblib.load(ROOT_DIR / "artifacts" / "churn_model.joblib")
-    joblib.dump(prod_bundle, artifacts_dir / "churn_model.joblib")
+    prod_model_path = ROOT_DIR / "artifacts" / "churn_model.joblib"
+    if prod_model_path.exists():
+        prod_bundle = joblib.load(prod_model_path)
+        joblib.dump(prod_bundle, artifacts_dir / "churn_model.joblib")
+    else:
+        run_training_pipeline(
+            data_path=ROOT_DIR / "data" / "cell2celltrain.csv",
+            n_trials=1,
+            cv_splits=2,
+            artifacts_dir=artifacts_dir,
+            figures_dir=figures_dir,
+            max_rows=200,
+        )
     weak_meta = _sample_meta(pro_auc=0.25, pro_brier=0.45, pro_roi=-1.0, rea_auc=0.25, rea_brier=0.45, rea_roi=-1.0)
     (artifacts_dir / "training_metadata.json").write_text(json.dumps(weak_meta), encoding="utf-8")
 

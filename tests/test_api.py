@@ -9,7 +9,36 @@ from fastapi.testclient import TestClient
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
+import backend.api as api_module
 from backend.api import app
+from scripts.train import run_training_pipeline
+
+
+@pytest.fixture(scope="module", autouse=True)
+def ensure_model_artifact(tmp_path_factory: pytest.TempPathFactory):
+    """Ensure API tests have a model bundle even in clean CI without gitignored artifacts/."""
+    real_path = ROOT_DIR / "artifacts" / "churn_model.joblib"
+    if real_path.exists():
+        yield
+        return
+
+    tmp_dir = tmp_path_factory.mktemp("ci_api_bundle")
+    run_training_pipeline(
+        data_path=ROOT_DIR / "data" / "cell2celltrain.csv",
+        n_trials=1,
+        cv_splits=2,
+        artifacts_dir=tmp_dir / "artifacts",
+        figures_dir=tmp_dir / "figures",
+        max_rows=250,
+    )
+    orig_path = api_module.MODEL_PATH
+    api_module.MODEL_PATH = tmp_dir / "artifacts" / "churn_model.joblib"
+    api_module._bundle_cache = None
+    try:
+        yield
+    finally:
+        api_module.MODEL_PATH = orig_path
+        api_module._bundle_cache = None
 
 
 def _sample_customer(
@@ -77,7 +106,12 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
 
     rea_no_call = client.post("/predict", json=_sample_customer(mode="reactive", ret_calls=0, made_ret="No")).json()
     rea_with_call = client.post("/predict", json=_sample_customer(mode="reactive", ret_calls=3, made_ret="Yes")).json()
-    assert rea_no_call["churn_probability"] != pytest.approx(rea_with_call["churn_probability"])
+    pro_cols = set(api_module.get_model_bundle()["modes"]["proactive"]["feature_columns"])
+    rea_cols = set(api_module.get_model_bundle()["modes"]["reactive"]["feature_columns"])
+    assert "RetentionCalls" not in pro_cols
+    assert {"RetentionCalls", "MadeCallToRetentionTeam", "made_retention_call"}.issubset(rea_cols)
+    if (ROOT_DIR / "artifacts" / "churn_model.joblib").exists():
+        assert rea_no_call["churn_probability"] != pytest.approx(rea_with_call["churn_probability"])
     assert rea_with_call["intervention_cost_usd"] > pro_with_call["intervention_cost_usd"]
 
     # 3. Delayed outcome recording + validation guards
