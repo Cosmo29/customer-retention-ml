@@ -47,6 +47,10 @@ def _make_sample_raw_df() -> pd.DataFrame:
             "OutboundCalls": [0.0, 9.0, 19.0, 99.0, 10.0],
             "PeakCallsInOut": [10.0, 20.0, 40.0, 80.0, np.nan],
             "OffPeakCallsInOut": [4.0, 9.0, 19.0, 39.0, 10.0],
+            "PercChangeRevenues": [5.0, -2.0, 10.0, -5.0, np.nan],
+            "PercChangeMinutes": [-10.0, 2.0, -20.0, 10.0, 0.0],
+            "ActiveSubs": [1, 1, 2, 1, np.nan],
+            "UniqueSubs": [0, 1, 4, 2, 2],
         }
     )
 
@@ -159,6 +163,18 @@ def test_engineer_features_segments_and_edge_cases():
     assert featured.loc[1, "calls_per_minute"] == pytest.approx(19.0 / 200.0)
     assert pd.isna(featured.loc[4, "calls_per_minute"])
 
+    # Higher-signal trend, household activity & non-linear driver interactions
+    assert featured.loc[2, "revenue_vs_minutes_trend"] == pytest.approx(30.0)  # 10 - (-20)
+    assert pd.isna(featured.loc[4, "revenue_vs_minutes_trend"])
+    assert featured.loc[0, "active_sub_ratio"] == pytest.approx(0.0)  # UniqueSubs == 0 -> 0.0
+    assert featured.loc[2, "active_sub_ratio"] == pytest.approx(0.5)
+    assert pd.isna(featured.loc[4, "active_sub_ratio"])
+    assert featured.loc[0, "overage_to_recurring_ratio"] == pytest.approx(0.0)  # TotalRecurringCharge == 0 -> 0.0
+    assert featured.loc[1, "overage_to_recurring_ratio"] == pytest.approx(10.0 / 45.0)
+    assert featured.loc[0, "equipment_x_tenure_log"] == pytest.approx(0.0)  # -5 clipped -> log1p(0)=0
+    assert featured.loc[1, "equipment_x_tenure_log"] == pytest.approx(np.log1p(365.25) * np.log1p(12.0))
+    assert pd.isna(featured.loc[4, "equipment_x_tenure_log"])
+
 
 def test_prepare_inference_df_handles_new_behavioral_features_when_sparse():
     feature_cols = [
@@ -168,13 +184,25 @@ def test_prepare_inference_df_handles_new_behavioral_features_when_sparse():
         "peak_offpeak_ratio",
         "equipment_to_tenure_ratio",
         "calls_per_minute",
+        "revenue_vs_minutes_trend",
+        "active_sub_ratio",
+        "overage_to_recurring_ratio",
+        "equipment_x_tenure_log",
         "ServiceArea",
     ]
     sparse_record = [{"MonthlyRevenue": 60.0, "TotalRecurringCharge": 45.0, "MonthsInService": 12, "CurrentEquipmentDays": 360}]
     aligned = prepare_inference_df(sparse_record, feature_cols)
     assert aligned.loc[0, "recurring_vs_total_rev"] == pytest.approx(15.0)
     assert aligned.loc[0, "equipment_to_tenure_ratio"] == pytest.approx(1.0)
-    for col in ("inbound_outbound_ratio", "peak_offpeak_ratio", "calls_per_minute"):
+    assert aligned.loc[0, "equipment_x_tenure_log"] == pytest.approx(np.log1p(360.0) * np.log1p(12.0))
+    for col in (
+        "inbound_outbound_ratio",
+        "peak_offpeak_ratio",
+        "calls_per_minute",
+        "revenue_vs_minutes_trend",
+        "active_sub_ratio",
+        "overage_to_recurring_ratio",
+    ):
         assert aligned[col].dtype == np.float64
         assert pd.isna(aligned.loc[0, col])
 

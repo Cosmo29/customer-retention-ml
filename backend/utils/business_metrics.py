@@ -14,7 +14,10 @@ try:
         CUSTOMER_LTV_MONTHS,
         DEFAULT_TOPK_FRACTIONS,
         GROSS_MARGIN,
+        LOW_COST_CHECKIN_USD,
+        MIN_EXPECTED_ROI,
         OFFER_SUCCESS_RATE,
+        PAID_OFFER_LOWER_PROB,
         PERSUADABLE_LOWER_PROB,
         PERSUADABLE_UPPER_PROB,
         PROACTIVE_OFFER_SUCCESS_RATE,
@@ -32,7 +35,10 @@ except ImportError:  # When backend/ is directly on sys.path
         CUSTOMER_LTV_MONTHS,
         DEFAULT_TOPK_FRACTIONS,
         GROSS_MARGIN,
+        LOW_COST_CHECKIN_USD,
+        MIN_EXPECTED_ROI,
         OFFER_SUCCESS_RATE,
+        PAID_OFFER_LOWER_PROB,
         PERSUADABLE_LOWER_PROB,
         PERSUADABLE_UPPER_PROB,
         PROACTIVE_OFFER_SUCCESS_RATE,
@@ -64,6 +70,26 @@ def classify_uplift_quadrant(
     if prob <= upper_prob:
         return "PERSUADABLE"
     return "LOST_CAUSE"
+
+
+def classify_outreach_tier(
+    churn_prob: float,
+    expected_roi: float,
+    lower_prob: float = PERSUADABLE_LOWER_PROB,
+    paid_lower_prob: float = PAID_OFFER_LOWER_PROB,
+    upper_prob: float = PERSUADABLE_UPPER_PROB,
+    min_roi: float = MIN_EXPECTED_ROI,
+) -> str:
+    """Assign two-tier ROI-gated retention outreach policy from churn probability and expected ROI."""
+    prob = float(churn_prob)
+    roi_val = float(expected_roi)
+    if prob < lower_prob:
+        return "NO_OFFER"
+    if prob > upper_prob:
+        return "ESCALATED_REVIEW"
+    if prob >= paid_lower_prob and roi_val >= float(min_roi):
+        return "PAID_RETENTION_OFFER"
+    return "LOW_COST_CHECKIN"
 
 
 def assign_treatment_group(
@@ -385,8 +411,11 @@ def evaluate_persuadables_targeting(
     max_targets: int | None = None,
     holdout_rate: float = 0.0,
     customer_ids: Any = None,
+    min_roi: float = 0.0,
+    paid_lower_prob: float = PAID_OFFER_LOWER_PROB,
+    checkin_cost: float = LOW_COST_CHECKIN_USD,
 ) -> pd.DataFrame:
-    """Compare Persuadables-band uplift targeting (with optional capacity cap & A/B holdout) vs Top-30% & Blanket."""
+    """Compare Persuadables-band, Paid-Tier (ROI-gated), Two-Tier, Top-30%, and Blanket strategies."""
     y_t = np.asarray(y_true, dtype=int)
     probs = np.asarray(y_pred_proba, dtype=float)
     if y_t.shape != probs.shape:
@@ -412,7 +441,19 @@ def evaluate_persuadables_targeting(
     persuadable_band_mask = (probs >= lower_prob) & (probs <= upper_prob)
     lost_cause_mask = probs > upper_prob
     expected_customer_net = (probs * sr * ltv_arr) - intervention_cost
+    prob_weighted_roi = np.where(intervention_cost > 0.0, expected_customer_net / intervention_cost, 0.0)
     eligible_ev_mask = persuadable_band_mask & (expected_customer_net > 0.0)
+    if float(min_roi) > 0.0:
+        eligible_ev_mask = eligible_ev_mask & (prob_weighted_roi >= float(min_roi))
+
+    paid_min_roi = max(float(min_roi), MIN_EXPECTED_ROI)
+    paid_tier_mask = (
+        (probs >= paid_lower_prob)
+        & (probs <= upper_prob)
+        & (expected_customer_net > 0.0)
+        & (prob_weighted_roi >= paid_min_roi)
+    )
+    checkin_tier_mask = persuadable_band_mask & (~paid_tier_mask)
 
     # Rank eligible +EV persuadables by expected_customer_net descending and apply capacity cap if given
     selected_ev_mask = eligible_ev_mask.copy()
@@ -452,11 +493,19 @@ def evaluate_persuadables_targeting(
     blanket_profit = float(blanket_impact["expected_net_profit_usd"])
     blanket_spend = float(blanket_impact["total_investment_usd"])
 
-    strategy_masks = [
-        ("Persuadables (+EV in band)", persuadable_ev_treated_mask, control_holdout_count),
-        ("Persuadables (Full band)", persuadable_band_mask, 0),
-        ("Top-30% (Ranked)", top30_mask, 0),
-        ("Blanket Treat-All (100%)", blanket_mask, 0),
+    # Conservative 5% save rate for automated $0.25 check-ins vs full save rate for paid retention offers
+    checkin_sr = min(sr, 0.05)
+    two_tier_mask = paid_tier_mask | checkin_tier_mask
+    two_tier_costs = np.where(paid_tier_mask, intervention_cost, float(checkin_cost))
+    two_tier_rates = np.where(paid_tier_mask, sr, checkin_sr)
+
+    strategy_configs = [
+        ("Persuadables (+EV in band)", persuadable_ev_treated_mask, control_holdout_count, int(persuadable_ev_treated_mask.sum()), 0, intervention_cost, None),
+        ("Paid Tier (0.40-0.75, ROI>=1.0)", paid_tier_mask, 0, int(paid_tier_mask.sum()), 0, intervention_cost, None),
+        ("Two-Tier Combined (Paid + $0.25 Check-In)", two_tier_mask, 0, int(paid_tier_mask.sum()), int(checkin_tier_mask.sum()), two_tier_costs, two_tier_rates),
+        ("Persuadables (Full band)", persuadable_band_mask, 0, int(persuadable_band_mask.sum()), 0, intervention_cost, None),
+        ("Top-30% (Ranked)", top30_mask, 0, int(top30_mask.sum()), 0, intervention_cost, None),
+        ("Blanket Treat-All (100%)", blanket_mask, 0, int(blanket_mask.sum()), 0, intervention_cost, None),
     ]
 
     sure_count = int(sure_thing_mask.sum())
@@ -464,27 +513,40 @@ def evaluate_persuadables_targeting(
     lost_count = int(lost_cause_mask.sum())
 
     rows: list[dict[str, Any]] = []
-    for name, mask, holdout_cnt in strategy_masks:
+    for name, mask, holdout_cnt, paid_cnt, checkin_cnt, cost_arr, rate_arr in strategy_configs:
         y_p = mask.astype(int)
-        impact = _compute_impact_from_arrays(
-            y_t=y_t,
-            y_p=y_p,
-            ltv_arr=ltv_arr,
-            intervention_cost=intervention_cost,
-            success_rate=sr,
-        )
+        if rate_arr is None:
+            impact = _compute_impact_from_arrays(
+                y_t=y_t,
+                y_p=y_p,
+                ltv_arr=ltv_arr,
+                intervention_cost=cost_arr,
+                success_rate=sr,
+            )
+            gross_saved = float(impact["gross_saved_value_usd"])
+            spend = float(impact["total_investment_usd"])
+            net_profit = float(impact["expected_net_profit_usd"])
+            roi_val = float(impact["roi"])
+            captured = int(impact["true_positives"])
+        else:
+            tp_mask = (y_t == 1) & mask
+            spend = float(cost_arr[mask].sum())
+            gross_saved = float((rate_arr[tp_mask] * ltv_arr[tp_mask]).sum())
+            net_profit = gross_saved - spend
+            roi_val = net_profit / spend if spend > 0.0 else 0.0
+            captured = int(tp_mask.sum())
+
         n_targeted = int(mask.sum())
-        captured = int(impact["true_positives"])
         recall_val = captured / total_actual_churners if total_actual_churners > 0 else 0.0
         precision_val = captured / n_targeted if n_targeted > 0 else 0.0
         lift_val = precision_val / base_churn_rate if (base_churn_rate > 0 and n_targeted > 0) else 0.0
-        net_profit = float(impact["expected_net_profit_usd"])
-        spend = float(impact["total_investment_usd"])
 
         rows.append(
             {
                 "strategy": name,
                 "customers_targeted": n_targeted,
+                "paid_offer_count": paid_cnt,
+                "checkin_count": checkin_cnt,
                 "control_holdout_count": int(holdout_cnt),
                 "target_share": float(n_targeted / n_total),
                 "churners_captured": captured,
@@ -492,9 +554,9 @@ def evaluate_persuadables_targeting(
                 "precision": float(precision_val),
                 "lift_vs_random": float(lift_val),
                 "total_investment_usd": spend,
-                "gross_saved_value_usd": float(impact["gross_saved_value_usd"]),
+                "gross_saved_value_usd": gross_saved,
                 "expected_net_profit_usd": net_profit,
-                "roi": float(impact["roi"]),
+                "roi": float(roi_val),
                 "profit_vs_blanket_usd": float(net_profit - blanket_profit),
                 "spend_saved_vs_blanket_usd": float(blanket_spend - spend),
                 "sure_things_count": sure_count,
@@ -557,8 +619,9 @@ def get_retention_strategy(
     success_rate: float | None = None,
     lower_prob: float = PERSUADABLE_LOWER_PROB,
     upper_prob: float = PERSUADABLE_UPPER_PROB,
+    min_roi: float = MIN_EXPECTED_ROI,
 ) -> dict[str, Any]:
-    """Get mode-aware, segment- and uplift-quadrant-specific retention strategy in USD."""
+    """Get mode-aware, segment-, uplift-quadrant-, and ROI-tier-specific retention strategy in USD."""
     resolved_cost, resolved_rate = _resolve_mode_economics(
         mode=mode,
         contact_cost=contact_cost,
@@ -571,16 +634,45 @@ def get_retention_strategy(
         upper_prob=upper_prob,
     )
 
-    if uplift_segment == "LOST_CAUSE":
+    custom_cost = retention_offers.get(segment) if retention_offers is not None else None
+    roi_calc = calculate_customer_roi(
+        monthly_revenue=monthly_revenue,
+        tenure=tenure,
+        retention_cost_usd=custom_cost,
+        segment=segment,
+        contact_cost=resolved_cost,
+        success_rate=resolved_rate,
+    )
+
+    prob_weighted_net = (float(churn_prob) * resolved_rate * roi_calc["ltv_usd"]) - roi_calc["retention_cost_usd"]
+    prob_weighted_roi = (
+        prob_weighted_net / roi_calc["retention_cost_usd"] if roi_calc["retention_cost_usd"] > 0 else 0.0
+    )
+    outreach_tier = classify_outreach_tier(
+        churn_prob=churn_prob,
+        expected_roi=prob_weighted_roi,
+        lower_prob=lower_prob,
+        upper_prob=upper_prob,
+        min_roi=min_roi,
+    )
+    checkin_cost_usd = float(LOW_COST_CHECKIN_USD) if outreach_tier == "LOW_COST_CHECKIN" else 0.0
+
+    if outreach_tier == "ESCALATED_REVIEW":
         actions = [
             "Do not burn promotional credit; route to root-cause / exit feedback survey",
             "Schedule senior save-desk review only if strategic account",
             "Inspect handset age and network drop drivers before offering subsidy",
         ]
-    elif uplift_segment == "SURE_THING":
+    elif outreach_tier == "NO_OFFER":
         actions = [
             "No discount required; keep in low-cost automated lifecycle nurture",
             "Monitor service quality metrics for sudden drop/care spikes",
+        ]
+    elif outreach_tier == "LOW_COST_CHECKIN":
+        actions = [
+            "Send low-cost automated SMS/in-app service quality check-in ($0.25, no promo credit)",
+            "Offer self-service plan/usage check without paid discount",
+            "Escalate to paid retention offer only if churn risk crosses 40% with ROI >= 1.0x",
         ]
     else:
         segment_actions = {
@@ -602,29 +694,23 @@ def get_retention_strategy(
         }
         actions = segment_actions[segment]
 
-    if churn_prob >= upper_prob:
+    if outreach_tier == "ESCALATED_REVIEW":
         risk_level = "HIGH"
         urgency = "Immediate escalated review (Lost-Cause guard)"
-    elif churn_prob >= max(threshold, lower_prob):
+    elif outreach_tier == "PAID_RETENTION_OFFER":
         risk_level = "MEDIUM"
-        urgency = "Target now (Persuadable sweet spot)"
+        urgency = "Target now (Paid retention offer — ROI >= threshold)"
+    elif outreach_tier == "LOW_COST_CHECKIN":
+        risk_level = "MEDIUM"
+        urgency = "Low-cost automated check-in ($0.25 — preserve promo budget)"
     else:
         risk_level = "LOW"
         urgency = "Monitor only (Sure-Thing — save promo budget)"
 
-    custom_cost = retention_offers.get(segment) if retention_offers is not None else None
-    roi_calc = calculate_customer_roi(
-        monthly_revenue=monthly_revenue,
-        tenure=tenure,
-        retention_cost_usd=custom_cost,
-        segment=segment,
-        contact_cost=resolved_cost,
-        success_rate=resolved_rate,
-    )
-
     return {
         "segment": segment,
         "uplift_segment": uplift_segment,
+        "outreach_tier": outreach_tier,
         "mode": str(mode).strip().lower(),
         "risk_level": risk_level,
         "churn_probability": float(churn_prob),
@@ -632,8 +718,11 @@ def get_retention_strategy(
         "ltv_usd": roi_calc["ltv_usd"],
         "ltv_gross_usd": roi_calc["ltv_gross_usd"],
         "retention_cost_usd": roi_calc["retention_cost_usd"],
+        "checkin_cost_usd": checkin_cost_usd,
         "expected_net_profit_usd": roi_calc["expected_net_profit_usd"],
         "expected_roi": roi_calc["roi"],
+        "prob_weighted_net_profit_usd": float(prob_weighted_net),
+        "prob_weighted_roi": float(prob_weighted_roi),
         "worth_retaining": roi_calc["worth_retaining"],
         "recommended_actions": actions,
         "contact_cost_used": resolved_cost,

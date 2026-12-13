@@ -25,9 +25,12 @@ REACTIVE_OFFER_SUCCESS_RATE = 0.35  # 35% inbound save-desk acceptance/save rate
 OFFER_SUCCESS_RATE = PROACTIVE_OFFER_SUCCESS_RATE  # Conservative proactive default
 EMPIRICAL_OFFER_SUCCESS_RATE = 0.5049  # Historical Cell2Cell retention-call acceptance rate
 
-# Persuadables-band uplift targeting thresholds
+# Persuadables-band uplift targeting & two-tier outreach thresholds
 PERSUADABLE_LOWER_PROB = 0.30
 PERSUADABLE_UPPER_PROB = 0.75
+PAID_OFFER_LOWER_PROB = 0.40
+MIN_EXPECTED_ROI = 1.0
+LOW_COST_CHECKIN_USD = 0.25
 
 # Customer segmentation (MonthlyRevenue in USD; open bounds handle negative/high-revenue outliers)
 SEGMENT_BINS = [float("-inf"), 50.0, 80.0, float("inf")]
@@ -77,6 +80,9 @@ VALID_CHURN_VALUES = {"Yes", "No"}
 RANDOM_STATE = 42
 TEST_SIZE = 0.2
 N_OPTUNA_TRIALS = 20
+N_OPTUNA_TRIALS_XGB = N_OPTUNA_TRIALS
+N_OPTUNA_TRIALS_LGB = 15
+N_OPTUNA_TRIALS_CAT = 10
 OPTUNA_CV_SPLITS = 5
 CALIBRATION_CV_SPLITS = 5
 TARGET_ENCODER_CV_SPLITS = 5

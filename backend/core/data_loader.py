@@ -182,6 +182,11 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     outbound_calls = _get_numeric_col(df, "OutboundCalls")
     peak_calls = _get_numeric_col(df, "PeakCallsInOut")
     offpeak_calls = _get_numeric_col(df, "OffPeakCallsInOut")
+    perc_change_rev = _get_numeric_col(df, "PercChangeRevenues")
+    perc_change_min = _get_numeric_col(df, "PercChangeMinutes")
+    active_subs = _get_numeric_col(df, "ActiveSubs")
+    unique_subs = _get_numeric_col(df, "UniqueSubs")
+    overage_minutes = _get_numeric_col(df, "OverageMinutes")
 
     # Gross revenue LTV and margin-adjusted LTV in USD
     df["LTV_gross"] = monthly_rev * CUSTOMER_LTV_MONTHS
@@ -207,6 +212,14 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     df["peak_offpeak_ratio"] = _safe_divide(peak_calls, offpeak_calls + 1.0)
     df["equipment_to_tenure_ratio"] = equipment_days.clip(lower=0) / (months_in_service.clip(lower=1) * 30.0)
     df["calls_per_minute"] = _safe_divide(inbound_calls + outbound_calls, monthly_minutes)
+
+    # Higher-signal Cell2Cell trend, household activity & non-linear driver interactions
+    df["revenue_vs_minutes_trend"] = perc_change_rev - perc_change_min
+    df["active_sub_ratio"] = _safe_divide(active_subs, unique_subs)
+    df["overage_to_recurring_ratio"] = _safe_divide(overage_minutes, total_recurring)
+    df["equipment_x_tenure_log"] = np.log1p(equipment_days.clip(lower=0)) * np.log1p(
+        months_in_service.clip(lower=0)
+    )
 
     if "OverageMinutes" in df.columns:
         overage = pd.to_numeric(df["OverageMinutes"], errors="coerce")
@@ -402,6 +415,10 @@ def prepare_inference_df(
             "peak_offpeak_ratio",
             "equipment_to_tenure_ratio",
             "calls_per_minute",
+            "revenue_vs_minutes_trend",
+            "active_sub_ratio",
+            "overage_to_recurring_ratio",
+            "equipment_x_tenure_log",
         }:
             aligned[col] = pd.to_numeric(aligned[col], errors="coerce").astype("float64")
         else:

@@ -26,6 +26,9 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend.config import (
     CURRENCY_CODE,
+    LOW_COST_CHECKIN_USD,
+    MIN_EXPECTED_ROI,
+    PAID_OFFER_LOWER_PROB,
     PERSUADABLE_LOWER_PROB,
     PERSUADABLE_UPPER_PROB,
     RECOMMENDED_TOPK,
@@ -36,6 +39,7 @@ from backend.monitoring.drift import compute_drift_report
 from backend.utils.business_metrics import (
     assign_treatment_group,
     calculate_customer_roi,
+    classify_outreach_tier,
     classify_uplift_quadrant,
     get_retention_strategy,
 )
@@ -153,6 +157,7 @@ class CustomerFeatures(BaseModel):
     CustomerID: str | int = "API_USER"
     mode: Literal["proactive", "reactive"] = "proactive"
     holdout_rate: float = Field(0.0, ge=0.0, le=0.5)
+    min_roi: float = Field(MIN_EXPECTED_ROI, ge=0.0)
     MonthlyRevenue: float = Field(..., description="Monthly revenue in USD")
     MonthlyMinutes: float = Field(..., ge=0.0, description="Monthly minutes of usage")
     TotalRecurringCharge: float = Field(..., description="Monthly recurring charge in USD")
@@ -181,6 +186,7 @@ class BatchPredictRequest(BaseModel):
     top_k: float = Field(RECOMMENDED_TOPK, gt=0.0, le=1.0)
     max_targets: int | None = Field(None, ge=1)
     holdout_rate: float = Field(0.0, ge=0.0, le=0.5)
+    min_roi: float = Field(MIN_EXPECTED_ROI, ge=0.0)
 
 
 class OutcomeRequest(BaseModel):
@@ -248,7 +254,7 @@ def predict_churn(customer: CustomerFeatures) -> dict[str, Any]:
     mode_bundle = get_mode_bundle(bundle, mode=customer.mode)
     store = get_store()
 
-    payload = customer.model_dump(exclude={"mode", "holdout_rate"})
+    payload = customer.model_dump(exclude={"mode", "holdout_rate", "min_roi"})
     feature_columns = mode_bundle["feature_columns"]
     cutoff = float(mode_bundle["recommended_cutoff"])
     contact_cost_usd = float(mode_bundle["contact_cost_usd"])
@@ -272,27 +278,32 @@ def predict_churn(customer: CustomerFeatures) -> dict[str, Any]:
         threshold=cutoff,
         contact_cost=contact_cost_usd,
         success_rate=success_rate,
+        min_roi=float(customer.min_roi),
     )
 
-    is_targeted_persuadable = strategy["uplift_segment"] == "PERSUADABLE"
-    if is_targeted_persuadable:
+    outreach_tier = str(strategy["outreach_tier"])
+    if outreach_tier in {"PAID_RETENTION_OFFER", "LOW_COST_CHECKIN"}:
         treatment_group = (
             assign_treatment_group(customer.CustomerID, holdout_rate=float(customer.holdout_rate))
             if float(customer.holdout_rate) > 0.0
             else "TREATMENT"
         )
-    elif will_churn:
-        treatment_group = "TREATMENT"
     else:
         treatment_group = "NONE"
 
-    intervention_cost_usd = float(strategy["retention_cost_usd"])
-    expected_net_profit_usd = float(strategy["expected_net_profit_usd"])
-    expected_roi = float(strategy["expected_roi"])
-    if treatment_group == "CONTROL_NO_OFFER":
+    if treatment_group == "CONTROL_NO_OFFER" or outreach_tier in {"NO_OFFER", "ESCALATED_REVIEW"}:
         intervention_cost_usd = 0.0
         expected_net_profit_usd = 0.0
         expected_roi = 0.0
+    elif outreach_tier == "LOW_COST_CHECKIN":
+        intervention_cost_usd = float(LOW_COST_CHECKIN_USD)
+        checkin_save_rate = min(success_rate, 0.05)
+        expected_net_profit_usd = (churn_prob * checkin_save_rate * float(strategy["ltv_usd"])) - intervention_cost_usd
+        expected_roi = expected_net_profit_usd / intervention_cost_usd if intervention_cost_usd > 0 else 0.0
+    else:
+        intervention_cost_usd = float(strategy["retention_cost_usd"])
+        expected_net_profit_usd = float(strategy["prob_weighted_net_profit_usd"])
+        expected_roi = float(strategy["prob_weighted_roi"])
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -324,6 +335,7 @@ def predict_churn(customer: CustomerFeatures) -> dict[str, Any]:
         "recommended_cutoff": cutoff,
         "risk_level": strategy["risk_level"],
         "uplift_segment": strategy["uplift_segment"],
+        "outreach_tier": outreach_tier,
         "treatment_group": treatment_group,
         "segment": strategy["segment"],
         "shap_top_drivers": shap_drivers,
@@ -332,6 +344,8 @@ def predict_churn(customer: CustomerFeatures) -> dict[str, Any]:
         "intervention_cost_usd": intervention_cost_usd,
         "expected_net_profit_usd": expected_net_profit_usd,
         "expected_roi": expected_roi,
+        "prob_weighted_net_profit_usd": float(strategy["prob_weighted_net_profit_usd"]),
+        "prob_weighted_roi": float(strategy["prob_weighted_roi"]),
         "recommended_actions": strategy["recommended_actions"],
         "latency_ms": latency_ms,
     }
@@ -348,7 +362,7 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
     mode_bundle = get_mode_bundle(bundle, mode=request.mode)
     store = get_store()
 
-    raw_records = [c.model_dump(exclude={"mode", "holdout_rate"}) for c in request.customers]
+    raw_records = [c.model_dump(exclude={"mode", "holdout_rate", "min_roi"}) for c in request.customers]
     feature_columns = mode_bundle["feature_columns"]
     contact_cost_usd = float(mode_bundle["contact_cost_usd"])
     success_rate = float(mode_bundle["success_rate"])
@@ -367,6 +381,10 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
 
     roi_infos = []
     expected_nets = np.zeros(n_customers, dtype=float)
+    prob_weighted_rois = np.zeros(n_customers, dtype=float)
+    outreach_tiers: list[str] = []
+    min_roi = float(request.min_roi)
+
     for idx, raw in enumerate(raw_records):
         rev = float(raw.get("MonthlyRevenue") or 0.0)
         tenure = raw.get("MonthsInService")
@@ -377,21 +395,24 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
             success_rate=success_rate,
         )
         roi_infos.append(info)
-        expected_nets[idx] = (float(probs[idx]) * info["ltv_usd"] * success_rate) - info["retention_cost_usd"]
+        net_i = (float(probs[idx]) * info["ltv_usd"] * success_rate) - info["retention_cost_usd"]
+        expected_nets[idx] = net_i
+        roi_i = net_i / info["retention_cost_usd"] if info["retention_cost_usd"] > 0 else 0.0
+        prob_weighted_rois[idx] = roi_i
+        outreach_tiers.append(classify_outreach_tier(float(probs[idx]), roi_i, min_roi=min_roi))
 
     if request.targeting_mode == "persuadables":
         eligible = [
             idx
             for idx in range(n_customers)
-            if (PERSUADABLE_LOWER_PROB <= float(probs[idx]) <= PERSUADABLE_UPPER_PROB)
-            and (expected_nets[idx] > 0.0)
+            if outreach_tiers[idx] == "PAID_RETENTION_OFFER" and expected_nets[idx] > 0.0
         ]
-        # Rank eligible +EV Persuadables by expected net profit descending for capacity constraint
+        # Rank eligible Paid-Tier Persuadables by expected net profit descending for capacity constraint
         eligible.sort(key=lambda idx: expected_nets[idx], reverse=True)
         if request.max_targets is not None:
             eligible = eligible[: int(request.max_targets)]
         selected_indices = set(eligible)
-        batch_cutoff = float(PERSUADABLE_LOWER_PROB)
+        batch_cutoff = float(PAID_OFFER_LOWER_PROB)
     else:
         n_target = min(n_customers, max(1, int(round(float(request.top_k) * n_customers))))
         selected_indices = {int(i) for i in order[:n_target]}
@@ -408,12 +429,20 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
     control_holdout_count = 0
     targeted_count = 0
     uplift_counts = {"SURE_THING": 0, "PERSUADABLE": 0, "LOST_CAUSE": 0}
+    outreach_tier_counts = {
+        "NO_OFFER": 0,
+        "LOW_COST_CHECKIN": 0,
+        "PAID_RETENTION_OFFER": 0,
+        "ESCALATED_REVIEW": 0,
+    }
 
     for idx, raw in enumerate(raw_records):
         prob = float(probs[idx])
         roi_info = roi_infos[idx]
         uplift_seg = classify_uplift_quadrant(prob)
+        outreach_tier = outreach_tiers[idx]
         uplift_counts[uplift_seg] += 1
+        outreach_tier_counts[outreach_tier] += 1
         customer_id = str(raw.get("CustomerID", f"BATCH_{idx}"))
 
         if idx in selected_indices:
@@ -434,7 +463,7 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
         else:
             cost_usd = float(roi_info["retention_cost_usd"])
             expected_net_i = float(expected_nets[idx])
-            expected_roi_i = float(roi_info["roi"])
+            expected_roi_i = float(prob_weighted_rois[idx])
 
         risk_level = (
             "HIGH" if prob >= PERSUADABLE_UPPER_PROB else ("MEDIUM" if prob >= PERSUADABLE_LOWER_PROB else "LOW")
@@ -454,6 +483,7 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
             "will_churn": is_treated,
             "risk_level": risk_level,
             "uplift_segment": uplift_seg,
+            "outreach_tier": outreach_tier,
             "treatment_group": treatment_group,
             "segment": roi_info["segment"],
             "ltv_usd": roi_info["ltv_usd"],
@@ -502,6 +532,7 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
             "control_holdout_count": control_holdout_count,
             "max_targets": request.max_targets,
             "holdout_rate": float(request.holdout_rate),
+            "min_roi": min_roi,
             "cutoff_probability": batch_cutoff,
             "top_k": float(request.top_k) if request.targeting_mode == "topk" else None,
             "total_investment_usd": float(total_investment_usd),
@@ -513,6 +544,7 @@ def predict_batch(request: BatchPredictRequest) -> dict[str, Any]:
             "sure_things_count": uplift_counts["SURE_THING"],
             "persuadables_count": uplift_counts["PERSUADABLE"],
             "lost_causes_count": uplift_counts["LOST_CAUSE"],
+            "outreach_tier_counts": outreach_tier_counts,
             "latency_ms": float(total_latency_ms),
         },
     }

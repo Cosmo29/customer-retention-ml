@@ -30,16 +30,19 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend.config import (
     DATA_PATH,
+    MIN_EXPECTED_ROI,
+    PAID_OFFER_LOWER_PROB,
     PERSUADABLE_LOWER_PROB,
     PERSUADABLE_UPPER_PROB,
     RANDOM_STATE,
     RECOMMENDED_TOPK,
 )
 from backend.core.data_loader import prepare_inference_df
-from backend.models.classifier import explain_single_prediction
+from backend.models.classifier import explain_single_prediction, warm_shap_explainers
 from backend.monitoring.drift import compute_drift_report
 from backend.utils.business_metrics import (
     calculate_customer_roi,
+    classify_outreach_tier,
     classify_uplift_quadrant,
     get_retention_strategy,
 )
@@ -108,6 +111,15 @@ FRIENDLY_FEATURE_NAMES: dict[str, str] = {
     "revenue_per_minute": "Cost per Minute ($)",
     "care_calls_per_month": "Support Calls / Month",
     "overage_ratio": "Overage Share",
+    "recurring_vs_total_rev": "Billing Shock vs Base Plan ($)",
+    "inbound_outbound_ratio": "Inbound / Outbound Call Ratio",
+    "peak_offpeak_ratio": "Peak / Off-Peak Call Ratio",
+    "calls_per_minute": "Calls per Minute",
+    "revenue_vs_minutes_trend": "Bill vs Usage Trend (%)",
+    "active_sub_ratio": "Active Line Share",
+    "overage_to_recurring_ratio": "Overage vs Base Plan",
+    "equipment_x_tenure_log": "Phone Age x Tenure Interaction",
+    "ServiceArea_target_enc": "Service Area Historical Risk",
 }
 
 DEMO_PRESETS: dict[str, dict[str, Any]] = {
@@ -207,9 +219,11 @@ def format_usd(value: float, decimals: int = 0) -> str:
 
 @st.cache_resource
 def load_model_bundle() -> dict[str, Any] | None:
-    """Load the frozen dual-mode Cell2Cell model bundle from disk."""
+    """Load the frozen dual-mode Cell2Cell model bundle from disk and warm fold-0 SHAP explainers."""
     if ARTIFACT_PATH.exists():
-        return joblib.load(ARTIFACT_PATH)
+        loaded = joblib.load(ARTIFACT_PATH)
+        warm_shap_explainers(loaded, max_folds=1)
+        return loaded
     return None
 
 
@@ -943,12 +957,23 @@ def render_dashboard() -> None:
                     st.caption("Showing unedited baseline score.")
             with m_col:
                 st.metric("12-Month Margin Value", format_usd(strategy["ltv_usd"]))
-                if strategy["uplift_segment"] == "PERSUADABLE":
+                tier_labels = {
+                    "PAID_RETENTION_OFFER": "Paid Retention Offer",
+                    "LOW_COST_CHECKIN": "Low-Cost Check-In ($0.25)",
+                    "NO_OFFER": "No Offer",
+                    "ESCALATED_REVIEW": "Specialist Review",
+                }
+                tier_text = tier_labels.get(strategy["outreach_tier"], strategy["outreach_tier"])
+                if strategy["outreach_tier"] == "PAID_RETENTION_OFFER":
                     st.metric("Offer + Contact Cost", format_usd(strategy["retention_cost_usd"], 2))
-                    st.metric("Expected Net Profit", format_usd(strategy["expected_net_profit_usd"], 2), delta=f"{strategy['expected_roi']:.2f}x ROI")
+                    st.metric("Expected Net Profit", format_usd(strategy["prob_weighted_net_profit_usd"], 2), delta=f"{strategy['prob_weighted_roi']:.2f}x Prob-Weighted ROI")
+                elif strategy["outreach_tier"] == "LOW_COST_CHECKIN":
+                    st.metric("Automated Check-In Cost", format_usd(strategy["checkin_cost_usd"], 2), delta="No paid promo credit", delta_color="off")
+                    st.metric("Paid Offer (If Sent)", format_usd(strategy["prob_weighted_net_profit_usd"], 2), delta="Below ROI / 40% gate", delta_color="off")
                 else:
                     st.metric("Offer Cost (If Sent)", format_usd(strategy["retention_cost_usd"], 2), delta="Skipped ($0 spent)", delta_color="off")
                     st.metric("Net Profit (If Offered)", format_usd(strategy["expected_net_profit_usd"], 2), delta="Hold offer, save budget", delta_color="off")
+                st.caption(f"Outreach Tier: **{tier_text}**")
 
             st.plotly_chart(build_shap_figure(scored["drivers"]), width="stretch")
 
@@ -1043,6 +1068,15 @@ def render_dashboard() -> None:
                         step=25,
                     )
                 )
+                min_roi_filter = float(
+                    st.number_input(
+                        "Min Expected ROI for Paid Offer",
+                        min_value=0.0,
+                        max_value=3.0,
+                        value=float(MIN_EXPECTED_ROI),
+                        step=0.25,
+                    )
+                )
                 log_to_store = st.checkbox("Log batch to Health Monitor", value=False)
 
         with b_run:
@@ -1079,16 +1113,22 @@ def render_dashboard() -> None:
                         )
                     )
 
+                outreach_tiers = []
+                for i in range(n_rows):
+                    net_i = (float(probs[i]) * success_rate * roi_list[i]["ltv_usd"]) - roi_list[i]["retention_cost_usd"]
+                    roi_i = net_i / roi_list[i]["retention_cost_usd"] if roi_list[i]["retention_cost_usd"] > 0 else 0.0
+                    outreach_tiers.append(classify_outreach_tier(float(probs[i]), roi_i, min_roi=min_roi_filter))
+
                 if targeting_choice.startswith("Worth-Saving"):
                     target_flags = np.array(
                         [
-                            (PERSUADABLE_LOWER_PROB <= float(probs[i]) <= PERSUADABLE_UPPER_PROB)
+                            outreach_tiers[i] == "PAID_RETENTION_OFFER"
                             and ((float(probs[i]) * success_rate * roi_list[i]["ltv_usd"]) - roi_list[i]["retention_cost_usd"] > 0.0)
                             for i in range(n_rows)
                         ],
                         dtype=bool,
                     )
-                    cutoff_prob = float(PERSUADABLE_LOWER_PROB)
+                    cutoff_prob = float(PAID_OFFER_LOWER_PROB)
                 else:
                     n_target = min(n_rows, max(1, int(round((top_k_pct / 100.0) * n_rows))))
                     target_flags = np.zeros(n_rows, dtype=bool)
@@ -1112,6 +1152,7 @@ def render_dashboard() -> None:
                     prob = float(probs[idx])
                     targeted = bool(target_flags[idx])
                     uplift_seg = classify_uplift_quadrant(prob)
+                    outreach_tier = outreach_tiers[idx]
                     expected_saved = prob * roi_info["ltv_usd"] * success_rate
                     risk_level = (
                         "HIGH" if prob >= PERSUADABLE_UPPER_PROB else ("MEDIUM" if prob >= PERSUADABLE_LOWER_PROB else "LOW")
@@ -1125,6 +1166,7 @@ def render_dashboard() -> None:
                             "CustomerID": cust_id,
                             "ChurnProbability": prob,
                             "TargetFlag": targeted,
+                            "OutreachTier": outreach_tier,
                             "UpliftSegment": uplift_seg,
                             "GroupLabel": UPLIFT_DISPLAY[uplift_seg]["label"],
                             "Segment": roi_info["segment"],
@@ -1185,10 +1227,10 @@ def render_dashboard() -> None:
             c3.metric("Expected Net Profit", format_usd(bsum["tot_net"]), delta=f"{bsum['tot_roi']:.2f}x ROI")
             c4.metric("Batch Speed", f"{bsum['total_ms']:.0f} ms", delta=f"{len(scored_df):,} rows", delta_color="off")
 
-            v1, v2 = st.columns(2)
-            with v1:
+            chart_left, chart_right = st.columns(2)
+            with chart_left:
                 st.plotly_chart(build_batch_quadrant_figure(scored_df), width="stretch")
-            with v2:
+            with chart_right:
                 st.plotly_chart(
                     build_batch_economics_figure(
                         targeted_spend=bsum["tot_inv"],
@@ -1218,6 +1260,7 @@ def render_dashboard() -> None:
                         "CustomerID",
                         "ChurnProbability",
                         "TargetFlag",
+                        "OutreachTier",
                         "GroupLabel",
                         "Segment",
                         "MonthlyRevenueUSD",
@@ -1229,6 +1272,7 @@ def render_dashboard() -> None:
                         "CustomerID": "Customer ID",
                         "ChurnProbability": "Churn Risk",
                         "TargetFlag": "Send Offer?",
+                        "OutreachTier": "Outreach Tier",
                         "GroupLabel": "Group",
                         "Segment": "Value Tier",
                         "MonthlyRevenueUSD": "Monthly Bill",

@@ -265,8 +265,8 @@ class BlendedGBDTClassifier(ClassifierMixin, BaseEstimator):
 
         self.estimators_ = [self.xgb_, self.lgb_, self.cat_]
         w_arr = np.asarray(self.weights, dtype=float)
-        if w_arr.shape != (3,) or np.sum(w_arr) <= 0:
-            raise ValueError(f"weights must be 3 positive numbers, got {self.weights}.")
+        if w_arr.shape != (3,) or np.any(w_arr < 0) or np.sum(w_arr) <= 0:
+            raise ValueError(f"weights must be 3 non-negative numbers with positive sum, got {self.weights}.")
         self.weights_ = w_arr / np.sum(w_arr)
         self.classes_ = np.unique(y_arr)
         self.n_features_in_ = int(np.asarray(X).shape[1])
@@ -696,6 +696,8 @@ def _compute_shap_matrix(
             category=UserWarning,
         )
         for est, weight in weighted_ests:
+            if float(weight) <= 0.0:
+                continue
             explainer = _get_tree_explainer(est)
             sv = _normalize_shap_array(explainer.shap_values(X_proc))
             contrib = sv * float(weight)

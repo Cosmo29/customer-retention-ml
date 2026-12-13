@@ -71,6 +71,10 @@ def _make_synthetic_cell2cell(n_rows: int = 120, seed: int = 42) -> pd.DataFrame
             "OutboundCalls": rng.uniform(0.0, 40.0, size=n_rows),
             "PeakCallsInOut": rng.uniform(0.0, 80.0, size=n_rows),
             "OffPeakCallsInOut": rng.uniform(0.0, 80.0, size=n_rows),
+            "PercChangeMinutes": rng.uniform(-50.0, 50.0, size=n_rows),
+            "PercChangeRevenues": rng.uniform(-30.0, 30.0, size=n_rows),
+            "ActiveSubs": rng.integers(1, 3, size=n_rows),
+            "UniqueSubs": rng.integers(1, 5, size=n_rows),
             "CreditRating": rng.choice(credit_ratings, size=n_rows),
             "Occupation": pd.Categorical(rng.choice(occupations, size=n_rows)),
         }
@@ -173,6 +177,7 @@ def test_blended_gbdt_calibration_and_cached_shap():
         xgb_params={"n_estimators": 20, "max_depth": 3},
         lgb_params={"n_estimators": 20, "min_child_samples": 10},
         cat_params={"iterations": 20, "depth": 3},
+        weights=(0.5, 0.3, 0.2),
     )
     cal_blend = CalibratedClassifierCV(estimator=blend, method="sigmoid", cv=2).fit(X_proc, y)
     probs = cal_blend.predict_proba(X_proc)[:, 1]
@@ -190,6 +195,17 @@ def test_blended_gbdt_calibration_and_cached_shap():
     drivers = explain_single_prediction((cal_blend, prep), df.iloc[[0]], top_n=5, fast_single_fold=True)
     assert len(drivers) == 5
     assert all(np.isfinite(d["shap_value"]) for d in drivers)
+
+    # Zero weight on one model works cleanly
+    blend_zero = BlendedGBDTClassifier(
+        xgb_params={"n_estimators": 10, "max_depth": 2},
+        lgb_params={"n_estimators": 10, "min_child_samples": 10},
+        cat_params={"iterations": 10, "depth": 2},
+        weights=(0.7, 0.3, 0.0),
+    ).fit(X_proc, y)
+    assert blend_zero.weights_.tolist() == pytest.approx([0.7, 0.3, 0.0])
+    z_drivers = explain_single_prediction((blend_zero, prep), df.iloc[[0]], top_n=3, fast_single_fold=True)
+    assert len(z_drivers) == 3
 
 
 def test_benchmark_models_runs_with_calibration_and_business_metrics():

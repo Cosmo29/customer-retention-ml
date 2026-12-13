@@ -57,6 +57,9 @@ from backend.config import (
     DEFAULT_TOPK_FRACTIONS,
     DRIFT_N_BINS,
     N_OPTUNA_TRIALS,
+    N_OPTUNA_TRIALS_CAT,
+    N_OPTUNA_TRIALS_LGB,
+    N_OPTUNA_TRIALS_XGB,
     OPTUNA_CV_SPLITS,
     PERSUADABLE_LOWER_PROB,
     PERSUADABLE_UPPER_PROB,
@@ -152,21 +155,21 @@ def _make_cat_estimator(
     )
 
 
-def tune_xgboost_optuna(
+def _precision_auc_score(y_true: np.ndarray, probs: np.ndarray) -> float:
+    """Combined Precision-oriented CV score balancing ranking (ROC-AUC) and positive precision (PR-AUC)."""
+    return 0.5 * float(roc_auc_score(y_true, probs)) + 0.5 * float(average_precision_score(y_true, probs))
+
+
+def _prepare_optuna_fold_cache(
     X_train: pd.DataFrame,
     y_train: np.ndarray,
-    n_trials: int = N_OPTUNA_TRIALS,
-    n_splits: int = OPTUNA_CV_SPLITS,
-    random_state: int = RANDOM_STATE,
-) -> tuple[dict[str, Any], float]:
-    """Tune XGBoost hyperparameters with Optuna using StratifiedKFold CV strictly inside X_train."""
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    n_splits: int,
+    random_state: int,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]:
+    """Precompute leak-free fold-preprocessed matrices once per Optuna study."""
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-    splits = list(skf.split(X_train, y_train))
-
-    # Precompute fold-preprocessed matrices once to avoid refitting TargetEncoder on every trial
     fold_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = []
-    for tr_idx, val_idx in splits:
+    for tr_idx, val_idx in skf.split(X_train, y_train):
         X_tr, y_tr = X_train.iloc[tr_idx], y_train[tr_idx]
         X_val, y_val = X_train.iloc[val_idx], y_train[val_idx]
         prep = build_preprocessor(
@@ -180,9 +183,52 @@ def tune_xgboost_optuna(
         X_val_proc = prep.transform(X_val)
         spw = float((y_tr == 0).sum()) / float(max((y_tr == 1).sum(), 1))
         fold_cache.append((X_tr_proc, y_tr, X_val_proc, y_val, spw))
+    return fold_cache
+
+
+def _run_optuna_study(
+    fold_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]],
+    suggest_params_fn: Callable[[optuna.Trial], dict[str, Any]],
+    build_estimator_fn: Callable[[dict[str, Any], float], Any],
+    n_trials: int,
+    random_state: int,
+) -> tuple[dict[str, Any], float]:
+    """Run an Optuna study maximizing 0.5 * ROC-AUC + 0.5 * PR-AUC with median pruning."""
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
 
     def objective(trial: optuna.Trial) -> float:
-        params = {
+        params = suggest_params_fn(trial)
+        fold_scores: list[float] = []
+        for step_idx, (X_tr_proc, y_tr, X_val_proc, y_val, spw) in enumerate(fold_cache):
+            est = build_estimator_fn(params, spw)
+            est.fit(X_tr_proc, y_tr)
+            preds = est.predict_proba(X_val_proc)[:, 1]
+            fold_scores.append(_precision_auc_score(y_val, preds))
+            trial.report(float(np.mean(fold_scores)), step=step_idx)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+        return float(np.mean(fold_scores))
+
+    sampler = optuna.samplers.TPESampler(seed=random_state)
+    pruner = optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=2)
+    study = optuna.create_study(direction="maximize", sampler=sampler, pruner=pruner)
+    study.optimize(objective, n_trials=n_trials)
+    return dict(study.best_params), float(study.best_value)
+
+
+def tune_xgboost_optuna(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    n_trials: int = N_OPTUNA_TRIALS_XGB,
+    n_splits: int = OPTUNA_CV_SPLITS,
+    random_state: int = RANDOM_STATE,
+    fold_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] | None = None,
+) -> tuple[dict[str, Any], float]:
+    """Tune XGBoost hyperparameters with Optuna optimizing 0.5*ROC-AUC + 0.5*PR-AUC inside X_train."""
+    cache = fold_cache or _prepare_optuna_fold_cache(X_train, y_train, n_splits, random_state)
+
+    def suggest_xgb(trial: optuna.Trial) -> dict[str, Any]:
+        return {
             "n_estimators": trial.suggest_int("n_estimators", 150, 500, step=50),
             "max_depth": trial.suggest_int("max_depth", 3, 7),
             "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.14, log=True),
@@ -192,23 +238,135 @@ def tune_xgboost_optuna(
             "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 5.0, log=True),
             "reg_lambda": trial.suggest_float("reg_lambda", 1e-2, 10.0, log=True),
         }
-        fold_aucs: list[float] = []
-        for step_idx, (X_tr_proc, y_tr, X_val_proc, y_val, spw) in enumerate(fold_cache):
-            est = _make_xgb_estimator(params, scale_pos_weight=spw, random_state=random_state)
-            est.fit(X_tr_proc, y_tr)
-            preds = est.predict_proba(X_val_proc)[:, 1]
-            fold_aucs.append(float(roc_auc_score(y_val, preds)))
-            trial.report(float(np.mean(fold_aucs)), step=step_idx)
-            if trial.should_prune():
-                raise optuna.TrialPruned()
 
-        return float(np.mean(fold_aucs))
+    return _run_optuna_study(
+        fold_cache=cache,
+        suggest_params_fn=suggest_xgb,
+        build_estimator_fn=lambda p, spw: _make_xgb_estimator(p, scale_pos_weight=spw, random_state=random_state),
+        n_trials=n_trials,
+        random_state=random_state,
+    )
 
-    sampler = optuna.samplers.TPESampler(seed=random_state)
-    pruner = optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=2)
-    study = optuna.create_study(direction="maximize", sampler=sampler, pruner=pruner)
-    study.optimize(objective, n_trials=n_trials)
-    return dict(study.best_params), float(study.best_value)
+
+def tune_lightgbm_optuna(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    n_trials: int = N_OPTUNA_TRIALS_LGB,
+    n_splits: int = OPTUNA_CV_SPLITS,
+    random_state: int = RANDOM_STATE,
+    fold_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] | None = None,
+) -> tuple[dict[str, Any], float]:
+    """Tune LightGBM hyperparameters with Optuna optimizing 0.5*ROC-AUC + 0.5*PR-AUC inside X_train."""
+    cache = fold_cache or _prepare_optuna_fold_cache(X_train, y_train, n_splits, random_state)
+    min_child_low = 5 if len(X_train) < 1000 else 20
+    min_child_high = 30 if len(X_train) < 1000 else 100
+
+    def suggest_lgb(trial: optuna.Trial) -> dict[str, Any]:
+        return {
+            "n_estimators": trial.suggest_int("n_estimators", 200, 550, step=50),
+            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.12, log=True),
+            "num_leaves": trial.suggest_int("num_leaves", 15, 63),
+            "min_child_samples": trial.suggest_int("min_child_samples", min_child_low, min_child_high),
+            "subsample": trial.suggest_float("subsample", 0.65, 1.0),
+            "subsample_freq": 1,
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.65, 1.0),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 5.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-2, 10.0, log=True),
+        }
+
+    return _run_optuna_study(
+        fold_cache=cache,
+        suggest_params_fn=suggest_lgb,
+        build_estimator_fn=lambda p, spw: _make_lgb_estimator(p, scale_pos_weight=spw, random_state=random_state),
+        n_trials=n_trials,
+        random_state=random_state,
+    )
+
+
+def tune_catboost_optuna(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    n_trials: int = N_OPTUNA_TRIALS_CAT,
+    n_splits: int = OPTUNA_CV_SPLITS,
+    random_state: int = RANDOM_STATE,
+    fold_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] | None = None,
+) -> tuple[dict[str, Any], float]:
+    """Tune CatBoost hyperparameters with Optuna optimizing 0.5*ROC-AUC + 0.5*PR-AUC inside X_train."""
+    cache = fold_cache or _prepare_optuna_fold_cache(X_train, y_train, n_splits, random_state)
+    iter_low = 100 if len(X_train) < 1000 else 200
+
+    def suggest_cat(trial: optuna.Trial) -> dict[str, Any]:
+        return {
+            "iterations": trial.suggest_int("iterations", iter_low, 450, step=50),
+            "depth": trial.suggest_int("depth", 4, 7),
+            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.12, log=True),
+            "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 12.0, log=True),
+            "rsm": trial.suggest_float("rsm", 0.65, 1.0),
+        }
+
+    return _run_optuna_study(
+        fold_cache=cache,
+        suggest_params_fn=suggest_cat,
+        build_estimator_fn=lambda p, spw: _make_cat_estimator(p, scale_pos_weight=spw, random_state=random_state),
+        n_trials=n_trials,
+        random_state=random_state,
+    )
+
+
+def learn_blend_weights(
+    oof_xgb: np.ndarray,
+    oof_lgb: np.ndarray,
+    oof_cat: np.ndarray,
+    y_true: np.ndarray,
+) -> tuple[float, float, float]:
+    """Learn non-negative simplex weights (sum=1.0) maximizing 0.5*ROC-AUC + 0.5*PR-AUC on OOF scores."""
+    p_xgb = np.asarray(oof_xgb, dtype=float)
+    p_lgb = np.asarray(oof_lgb, dtype=float)
+    p_cat = np.asarray(oof_cat, dtype=float)
+    y_arr = np.asarray(y_true, dtype=int)
+
+    best_weights = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    best_score = -1.0
+
+    # Coarse 0.05 simplex grid (231 points)
+    steps = np.linspace(0.0, 1.0, 21)
+    for i, w0 in enumerate(steps):
+        for w1 in steps[: 21 - i]:
+            w2 = max(0.0, 1.0 - float(w0) - float(w1))
+            blended = float(w0) * p_xgb + float(w1) * p_lgb + float(w2) * p_cat
+            score = _precision_auc_score(y_arr, blended)
+            if score > best_score:
+                best_score = score
+                best_weights = (float(w0), float(w1), float(w2))
+
+    # Fine 0.01 local refinement around top coarse grid point
+    c0, c1, _ = best_weights
+    for dw0 in np.arange(-0.05, 0.051, 0.01):
+        for dw1 in np.arange(-0.05, 0.051, 0.01):
+            w0 = float(c0 + dw0)
+            w1 = float(c1 + dw1)
+            w2 = 1.0 - w0 - w1
+            if w0 < -1e-9 or w1 < -1e-9 or w2 < -1e-9:
+                continue
+            w0 = max(0.0, w0)
+            w1 = max(0.0, w1)
+            w2 = max(0.0, w2)
+            total = w0 + w1 + w2
+            if total <= 0:
+                continue
+            w0, w1, w2 = w0 / total, w1 / total, w2 / total
+            blended = w0 * p_xgb + w1 * p_lgb + w2 * p_cat
+            score = _precision_auc_score(y_arr, blended)
+            if score > best_score:
+                best_score = score
+                best_weights = (round(w0, 4), round(w1, 4), round(w2, 4))
+
+    total = sum(best_weights)
+    return (
+        float(best_weights[0] / total),
+        float(best_weights[1] / total),
+        float(best_weights[2] / total),
+    )
 
 
 def compare_gbdt_candidates_cv(
@@ -219,14 +377,14 @@ def compare_gbdt_candidates_cv(
     cat_params: dict[str, Any],
     n_splits: int = CALIBRATION_CV_SPLITS,
     random_state: int = RANDOM_STATE,
-) -> tuple[pd.DataFrame, str, np.ndarray]:
-    """Compare XGBoost, LightGBM, CatBoost, and BlendedGBDT in 5-fold CV on X_train."""
+) -> tuple[pd.DataFrame, str, np.ndarray, tuple[float, float, float]]:
+    """Compare tuned XGBoost, LightGBM, CatBoost, and learned-weight BlendedGBDT in 5-fold CV."""
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     splits = list(skf.split(X_train, y_train))
 
-    candidates = ["XGBoost", "LightGBM", "CatBoost", "BlendedGBDT"]
-    oof_probs: dict[str, np.ndarray] = {m: np.zeros(len(X_train), dtype=float) for m in candidates}
-    fit_times: dict[str, float] = {m: 0.0 for m in candidates}
+    base_candidates = ["XGBoost", "LightGBM", "CatBoost"]
+    oof_probs: dict[str, np.ndarray] = {m: np.zeros(len(X_train), dtype=float) for m in base_candidates}
+    fit_times: dict[str, float] = {m: 0.0 for m in base_candidates}
 
     for tr_idx, val_idx in splits:
         X_tr, y_tr = X_train.iloc[tr_idx], y_train[tr_idx]
@@ -246,40 +404,58 @@ def compare_gbdt_candidates_cv(
         t0 = time.perf_counter()
         xgb_clf = _make_xgb_estimator(best_xgb_params, scale_pos_weight=spw, random_state=random_state).fit(X_tr_proc, y_tr)
         fit_times["XGBoost"] += time.perf_counter() - t0
-        p_xgb = xgb_clf.predict_proba(X_val_proc)[:, 1]
-        oof_probs["XGBoost"][val_idx] = p_xgb
+        oof_probs["XGBoost"][val_idx] = xgb_clf.predict_proba(X_val_proc)[:, 1]
 
         t1 = time.perf_counter()
         lgb_clf = _make_lgb_estimator(lgb_params, scale_pos_weight=spw, random_state=random_state).fit(X_tr_proc, y_tr)
         fit_times["LightGBM"] += time.perf_counter() - t1
-        p_lgb = lgb_clf.predict_proba(X_val_proc)[:, 1]
-        oof_probs["LightGBM"][val_idx] = p_lgb
+        oof_probs["LightGBM"][val_idx] = lgb_clf.predict_proba(X_val_proc)[:, 1]
 
         t2 = time.perf_counter()
         cat_clf = _make_cat_estimator(cat_params, scale_pos_weight=spw, random_state=random_state).fit(X_tr_proc, y_tr)
         fit_times["CatBoost"] += time.perf_counter() - t2
-        p_cat = cat_clf.predict_proba(X_val_proc)[:, 1]
-        oof_probs["CatBoost"][val_idx] = p_cat
+        oof_probs["CatBoost"][val_idx] = cat_clf.predict_proba(X_val_proc)[:, 1]
 
-        oof_probs["BlendedGBDT"][val_idx] = (p_xgb + p_lgb + p_cat) / 3.0
-        fit_times["BlendedGBDT"] = fit_times["XGBoost"] + fit_times["LightGBM"] + fit_times["CatBoost"]
+    learned_weights = learn_blend_weights(
+        oof_xgb=oof_probs["XGBoost"],
+        oof_lgb=oof_probs["LightGBM"],
+        oof_cat=oof_probs["CatBoost"],
+        y_true=y_train,
+    )
+    oof_probs["BlendedGBDT"] = (
+        learned_weights[0] * oof_probs["XGBoost"]
+        + learned_weights[1] * oof_probs["LightGBM"]
+        + learned_weights[2] * oof_probs["CatBoost"]
+    )
+    fit_times["BlendedGBDT"] = fit_times["XGBoost"] + fit_times["LightGBM"] + fit_times["CatBoost"]
 
     rows = []
-    for name in candidates:
+    for name in [*base_candidates, "BlendedGBDT"]:
         probs = oof_probs[name]
+        roc = float(roc_auc_score(y_train, probs))
+        pr = float(average_precision_score(y_train, probs))
         rows.append(
             {
                 "model": name,
-                "roc_auc": float(roc_auc_score(y_train, probs)),
-                "pr_auc": float(average_precision_score(y_train, probs)),
+                "roc_auc": roc,
+                "pr_auc": pr,
+                "combined_score": 0.5 * roc + 0.5 * pr,
                 "brier_score": float(brier_score_loss(y_train, probs)),
                 "fit_time_s": float(fit_times[name]),
             }
         )
 
-    comparison_df = pd.DataFrame(rows).sort_values("roc_auc", ascending=False).reset_index(drop=True)
-    winner = str(comparison_df.loc[0, "model"])
-    return comparison_df, winner, oof_probs[winner]
+    comparison_df = pd.DataFrame(rows).sort_values(["combined_score", "roc_auc"], ascending=False).reset_index(drop=True)
+    best_single = comparison_df[comparison_df["model"] != "BlendedGBDT"].iloc[0]
+    blend_row = comparison_df[comparison_df["model"] == "BlendedGBDT"].iloc[0]
+
+    # Only use BlendedGBDT if it strictly beats every individual tuned model on CV combined_score
+    if float(blend_row["combined_score"]) > float(best_single["combined_score"]) + 1e-6:
+        winner = "BlendedGBDT"
+    else:
+        winner = str(best_single["model"])
+
+    return comparison_df, winner, oof_probs[winner], learned_weights
 
 
 def _build_estimator_factory(
@@ -288,6 +464,7 @@ def _build_estimator_factory(
     lgb_params: dict[str, Any],
     cat_params: dict[str, Any],
     random_state: int,
+    blend_weights: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> Callable[[float], Any]:
     """Return a factory (scale_pos_weight -> estimator) for the selected model family."""
     if model_name == "BlendedGBDT":
@@ -295,7 +472,7 @@ def _build_estimator_factory(
             xgb_params=best_xgb_params,
             lgb_params=lgb_params,
             cat_params=cat_params,
-            weights=(1.0, 1.0, 1.0),
+            weights=blend_weights,
             scale_pos_weight=spw,
             random_state=random_state,
         )
@@ -359,7 +536,7 @@ def compare_calibrations_cv(
 
 
 def select_calibration_method(comparison_df: pd.DataFrame) -> str:
-    """Select calibration method with lowest Brier score that preserves ranking ROC-AUC."""
+    """Select calibration method with lowest Brier score that preserves ranking ROC-AUC & PR-AUC."""
     by_method = comparison_df.set_index("calibration_method")
     min_brier = float(by_method["brier_score"].min())
 
@@ -367,7 +544,9 @@ def select_calibration_method(comparison_df: pd.DataFrame) -> str:
     if not calibrated.empty:
         near_min = calibrated[calibrated["brier_score"] <= min_brier + 0.002]
         if "sigmoid" in near_min.index and "isotonic" in near_min.index:
-            if float(near_min.loc["sigmoid", "roc_auc"]) >= float(near_min.loc["isotonic", "roc_auc"]):
+            sig_score = 0.5 * float(near_min.loc["sigmoid", "roc_auc"]) + 0.5 * float(near_min.loc["sigmoid", "pr_auc"])
+            iso_score = 0.5 * float(near_min.loc["isotonic", "roc_auc"]) + 0.5 * float(near_min.loc["isotonic", "pr_auc"])
+            if sig_score >= iso_score:
                 return "sigmoid"
         return str(calibrated["brier_score"].idxmin())
 
@@ -650,42 +829,77 @@ def _train_single_mode(
     seg_train = seg_all.iloc[train_idx].reset_index(drop=True)
     seg_test = seg_all.iloc[test_idx].reset_index(drop=True)
 
-    # 1. Optuna XGBoost tuning strictly inside 80% train
-    best_xgb_params, best_optuna_auc = tune_xgboost_optuna(
+    # 1. Optuna tuning for XGBoost, LightGBM, and CatBoost strictly inside 80% train
+    #    Optimizes 0.5*ROC-AUC + 0.5*PR-AUC with a shared leak-free fold cache.
+    is_smoke = len(X_train) < 1000
+    xgb_trials = int(n_trials)
+    lgb_trials = min(int(n_trials), N_OPTUNA_TRIALS_LGB) if n_trials < N_OPTUNA_TRIALS_XGB else N_OPTUNA_TRIALS_LGB
+    cat_trials = min(int(n_trials), N_OPTUNA_TRIALS_CAT) if n_trials < N_OPTUNA_TRIALS_XGB else N_OPTUNA_TRIALS_CAT
+
+    optuna_fold_cache = _prepare_optuna_fold_cache(
         X_train=X_train,
         y_train=y_train,
-        n_trials=n_trials,
         n_splits=cv_splits,
         random_state=RANDOM_STATE,
     )
-    print(f"[{mode_name}] Optuna Best XGB ROC-AUC (CV): {best_optuna_auc:.5f}")
-    print(f"[{mode_name}] Best XGB Params: {best_xgb_params}")
+    best_xgb_params, best_xgb_score = tune_xgboost_optuna(
+        X_train=X_train,
+        y_train=y_train,
+        n_trials=xgb_trials,
+        n_splits=cv_splits,
+        random_state=RANDOM_STATE,
+        fold_cache=optuna_fold_cache,
+    )
+    best_lgb_params, best_lgb_score = tune_lightgbm_optuna(
+        X_train=X_train,
+        y_train=y_train,
+        n_trials=lgb_trials,
+        n_splits=cv_splits,
+        random_state=RANDOM_STATE,
+        fold_cache=optuna_fold_cache,
+    )
+    best_cat_params, best_cat_score = tune_catboost_optuna(
+        X_train=X_train,
+        y_train=y_train,
+        n_trials=cat_trials,
+        n_splits=cv_splits,
+        random_state=RANDOM_STATE,
+        fold_cache=optuna_fold_cache,
+    )
 
-    # Scale-down iterations gracefully only during fast synthetic smoke tests
-    is_smoke = len(X_train) < 1000
-    lgb_params = {**DEFAULT_LGB_PARAMS, "n_estimators": 80, "min_child_samples": 10} if is_smoke else dict(DEFAULT_LGB_PARAMS)
-    cat_params = {**DEFAULT_CAT_PARAMS, "iterations": 80} if is_smoke else dict(DEFAULT_CAT_PARAMS)
+    if is_smoke:
+        best_lgb_params = {**best_lgb_params, "n_estimators": min(int(best_lgb_params.get("n_estimators", 80)), 80), "min_child_samples": min(int(best_lgb_params.get("min_child_samples", 10)), 10)}
+        best_cat_params = {**best_cat_params, "iterations": min(int(best_cat_params.get("iterations", 80)), 80)}
 
-    # 2. Compare Optuna-XGBoost vs LightGBM vs CatBoost vs BlendedGBDT on 5-fold CV
-    model_comparison_df, selected_model_name, winner_oof_raw = compare_gbdt_candidates_cv(
+    print(f"[{mode_name}] Optuna Best Combined Score (0.5*ROC + 0.5*PR):")
+    print(f"  XGBoost ({xgb_trials}t):  {best_xgb_score:.5f} | params={best_xgb_params}")
+    print(f"  LightGBM ({lgb_trials}t): {best_lgb_score:.5f} | params={best_lgb_params}")
+    print(f"  CatBoost ({cat_trials}t): {best_cat_score:.5f} | params={best_cat_params}")
+
+    # 2. Compare Optuna-XGBoost vs Optuna-LightGBM vs Optuna-CatBoost vs Learned-Weight BlendedGBDT
+    model_comparison_df, selected_model_name, winner_oof_raw, learned_weights = compare_gbdt_candidates_cv(
         X_train=X_train,
         y_train=y_train,
         best_xgb_params=best_xgb_params,
-        lgb_params=lgb_params,
-        cat_params=cat_params,
+        lgb_params=best_lgb_params,
+        cat_params=best_cat_params,
         n_splits=cv_splits,
         random_state=RANDOM_STATE,
     )
     print(f"\n=== [{mode_name}] 4-Model GBDT CV Comparison (80% Train) ===")
     print(model_comparison_df.to_string(index=False))
-    print(f"[{mode_name}] Selected model family: {selected_model_name}")
+    print(
+        f"[{mode_name}] Learned blend weights (XGB, LGB, CAT): "
+        f"{tuple(round(w, 4) for w in learned_weights)} | Selected: {selected_model_name}"
+    )
 
     estimator_factory = _build_estimator_factory(
         model_name=selected_model_name,
         best_xgb_params=best_xgb_params,
-        lgb_params=lgb_params,
-        cat_params=cat_params,
+        lgb_params=best_lgb_params,
+        cat_params=best_cat_params,
         random_state=RANDOM_STATE,
+        blend_weights=learned_weights,
     )
 
     # 3. 3-way calibration comparison out-of-fold on winning model's CV probabilities
@@ -831,8 +1045,9 @@ def _train_single_mode(
         "success_rate": float(success_rate),
         "calibration_method": selected_cal,
         "best_params": best_xgb_params,
-        "lgb_params": lgb_params,
-        "cat_params": cat_params,
+        "lgb_params": best_lgb_params,
+        "cat_params": best_cat_params,
+        "blend_weights": list(learned_weights),
         "recommended_topk": RECOMMENDED_TOPK,
         "optimal_threshold": optimal_threshold,
         "cv_metrics": cv_metrics,
@@ -852,9 +1067,16 @@ def _train_single_mode(
         "success_rate": float(success_rate),
         "n_raw_features": int(X_train.shape[1]),
         "n_transformed_features": int(X_train_proc.shape[1]),
-        "optuna_n_trials": int(n_trials),
-        "optuna_best_cv_roc_auc": best_optuna_auc,
+        "optuna_trials": {"xgboost": xgb_trials, "lightgbm": lgb_trials, "catboost": cat_trials},
+        "optuna_best_combined_scores": {
+            "xgboost": float(best_xgb_score),
+            "lightgbm": float(best_lgb_score),
+            "catboost": float(best_cat_score),
+        },
         "best_params": best_xgb_params,
+        "best_lgb_params": best_lgb_params,
+        "best_cat_params": best_cat_params,
+        "blend_weights": list(learned_weights),
         "model_comparison": model_comparison_df.to_dict(orient="records"),
         "calibration_comparison": cal_comparison_df.to_dict(orient="records"),
         "calibration_method": selected_cal,

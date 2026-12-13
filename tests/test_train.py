@@ -18,7 +18,13 @@ from backend.models.classifier import (
     prepare_feature_matrix,
 )
 from backend.utils.business_metrics import evaluate_topk_targeting
-from scripts.train import run_training_pipeline
+from scripts.train import (
+    _precision_auc_score,
+    learn_blend_weights,
+    run_training_pipeline,
+    tune_catboost_optuna,
+    tune_lightgbm_optuna,
+)
 
 
 def test_evaluate_topk_targeting_ranking_and_blanket_identity():
@@ -116,11 +122,19 @@ def test_dual_mode_training_pipeline_smoke_and_shap(tmp_path: Path):
     assert expected_mode_keys.issubset(reloaded["modes"]["proactive"].keys())
     assert expected_mode_keys.issubset(reloaded["modes"]["reactive"].keys())
     assert len(reloaded["modes"]["proactive"]["model_comparison"]) == 4
+    assert len(reloaded["modes"]["proactive"]["blend_weights"]) == 3
+    assert sum(reloaded["modes"]["proactive"]["blend_weights"]) == pytest.approx(1.0)
     assert reloaded["modes"]["proactive"]["include_retention_features"] is False
     assert reloaded["modes"]["reactive"]["include_retention_features"] is True
+    meta_loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert set(meta_loaded["modes"]["proactive"]["optuna_best_combined_scores"].keys()) == {
+        "xgboost",
+        "lightgbm",
+        "catboost",
+    }
     assert len(reloaded["shap_top_features"]) == 10
     assert len(reloaded["topk_test_summary"]) == 5
-    assert len(reloaded["persuadables_test_summary"]) == 4
+    assert len(reloaded["persuadables_test_summary"]) == 6
 
     # Verify cached warm_shap_explainers + explain_single_prediction on both modes
     from backend.models.classifier import warm_shap_explainers
@@ -138,3 +152,31 @@ def test_dual_mode_training_pipeline_smoke_and_shap(tmp_path: Path):
             assert set(item.keys()) == {"feature", "value", "shap_value", "direction"}
             assert item["direction"] in {"increases_churn", "decreases_churn"}
             assert np.isfinite(item["shap_value"])
+
+
+def test_learn_blend_weights_and_lgb_cat_optuna():
+    rng = np.random.default_rng(7)
+    y_true = rng.integers(0, 2, size=120)
+    p_xgb = np.clip(0.2 + 0.5 * y_true + rng.normal(0, 0.15, size=120), 0.01, 0.99)
+    p_lgb = np.clip(0.2 + 0.5 * y_true + rng.normal(0, 0.15, size=120), 0.01, 0.99)
+    p_cat = np.clip(0.2 + 0.2 * y_true + rng.normal(0, 0.25, size=120), 0.01, 0.99)
+
+    weights = learn_blend_weights(p_xgb, p_lgb, p_cat, y_true)
+    assert len(weights) == 3
+    assert all(w >= 0.0 for w in weights)
+    assert sum(weights) == pytest.approx(1.0)
+    blend_score = _precision_auc_score(y_true, weights[0] * p_xgb + weights[1] * p_lgb + weights[2] * p_cat)
+    assert blend_score >= max(
+        _precision_auc_score(y_true, p_xgb),
+        _precision_auc_score(y_true, p_lgb),
+        _precision_auc_score(y_true, p_cat),
+    ) - 1e-12
+
+    df = engineer_features(clean_data(load_data("data/cell2celltrain.csv").head(120)))
+    X = prepare_feature_matrix(df, include_retention_features=False)
+    y = df["Churn"].to_numpy(dtype=int)
+
+    lgb_params, lgb_score = tune_lightgbm_optuna(X, y, n_trials=2, n_splits=2, random_state=42)
+    cat_params, cat_score = tune_catboost_optuna(X, y, n_trials=2, n_splits=2, random_state=42)
+    assert "num_leaves" in lgb_params and 0.0 <= lgb_score <= 1.0
+    assert "depth" in cat_params and 0.0 <= cat_score <= 1.0

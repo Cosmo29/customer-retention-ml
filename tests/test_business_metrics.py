@@ -13,7 +13,10 @@ from backend.config import (
     CONTACT_COST_USD,
     CUSTOMER_LTV_MONTHS,
     GROSS_MARGIN,
+    LOW_COST_CHECKIN_USD,
+    MIN_EXPECTED_ROI,
     OFFER_SUCCESS_RATE,
+    PAID_OFFER_LOWER_PROB,
     PERSUADABLE_LOWER_PROB,
     PERSUADABLE_UPPER_PROB,
     PROACTIVE_OFFER_SUCCESS_RATE,
@@ -26,6 +29,7 @@ from backend.utils.business_metrics import (
     assign_treatment_group,
     calculate_business_impact,
     calculate_customer_roi,
+    classify_outreach_tier,
     classify_uplift_quadrant,
     evaluate_persuadables_targeting,
     get_retention_strategy,
@@ -127,8 +131,10 @@ def test_classify_uplift_quadrant_and_persuadables_targeting():
     ltv_usd = np.array([300.0, 300.0, 400.0, 400.0, 400.0, 400.0, 0.0, 300.0, 400.0, 400.0])
 
     df_pers = evaluate_persuadables_targeting(y_true=y_true, y_pred_proba=probs, ltv_usd=ltv_usd)
-    assert len(df_pers) == 4
+    assert len(df_pers) == 6
     ev_row = df_pers.loc[df_pers["strategy"] == "Persuadables (+EV in band)"].iloc[0]
+    paid_row = df_pers.loc[df_pers["strategy"] == "Paid Tier (0.40-0.75, ROI>=1.0)"].iloc[0]
+    two_tier_row = df_pers.loc[df_pers["strategy"] == "Two-Tier Combined (Paid + $0.25 Check-In)"].iloc[0]
     band_row = df_pers.loc[df_pers["strategy"] == "Persuadables (Full band)"].iloc[0]
     blanket_row = df_pers.loc[df_pers["strategy"] == "Blanket Treat-All (100%)"].iloc[0]
 
@@ -136,9 +142,38 @@ def test_classify_uplift_quadrant_and_persuadables_targeting():
     assert ev_row["persuadables_count"] == 5
     assert ev_row["lost_causes_count"] == 2
     assert ev_row["customers_targeted"] == 4  # Excludes the $0 LTV customer inside band
+    assert paid_row["customers_targeted"] == 3  # 0.45, 0.55, 0.70 with ROI >= 1.0
+    assert paid_row["paid_offer_count"] == 3
+    assert two_tier_row["paid_offer_count"] == 3
+    assert two_tier_row["checkin_count"] == 2
     assert band_row["customers_targeted"] == 5
     assert ev_row["spend_saved_vs_blanket_usd"] > 0.0
     assert blanket_row["profit_vs_blanket_usd"] == pytest.approx(0.0)
+
+    # min_roi filtering narrows Persuadables (+EV in band)
+    df_roi = evaluate_persuadables_targeting(y_true=y_true, y_pred_proba=probs, ltv_usd=ltv_usd, min_roi=2.0)
+    roi_row = df_roi.loc[df_roi["strategy"] == "Persuadables (+EV in band)"].iloc[0]
+    assert roi_row["customers_targeted"] < ev_row["customers_targeted"]
+
+
+def test_classify_outreach_tier_and_roi_gated_strategy():
+    assert classify_outreach_tier(0.25, expected_roi=5.0) == "NO_OFFER"
+    assert classify_outreach_tier(0.35, expected_roi=5.0) == "LOW_COST_CHECKIN"
+    assert classify_outreach_tier(0.45, expected_roi=0.8, min_roi=1.0) == "LOW_COST_CHECKIN"
+    assert classify_outreach_tier(PAID_OFFER_LOWER_PROB, expected_roi=MIN_EXPECTED_ROI) == "PAID_RETENTION_OFFER"
+    assert classify_outreach_tier(0.76, expected_roi=5.0) == "ESCALATED_REVIEW"
+
+    # 0.35 risk falls in LOW_COST_CHECKIN ($0.25) even with high LTV
+    strat_checkin = get_retention_strategy(monthly_revenue=80.0, churn_prob=0.35, tenure=12, mode="proactive")
+    assert strat_checkin["outreach_tier"] == "LOW_COST_CHECKIN"
+    assert strat_checkin["checkin_cost_usd"] == pytest.approx(LOW_COST_CHECKIN_USD)
+    assert strat_checkin["prob_weighted_net_profit_usd"] > 0.0
+
+    # 0.55 risk with $80/mo (LTV=$480, cost=$21.20) -> prob_weighted_net = 0.55*0.25*480 - 21.2 = 44.8 -> ROI=2.11 >= 1.0
+    strat_paid = get_retention_strategy(monthly_revenue=80.0, churn_prob=0.55, tenure=12, mode="proactive")
+    assert strat_paid["outreach_tier"] == "PAID_RETENTION_OFFER"
+    assert strat_paid["checkin_cost_usd"] == 0.0
+    assert strat_paid["prob_weighted_roi"] >= MIN_EXPECTED_ROI
 
 
 def test_customer_roi_and_mode_aware_retention_strategy_usd():

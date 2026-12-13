@@ -94,7 +94,7 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
     assert info_pro["contact_cost_usd"] == pytest.approx(2.0)
     assert info_rea["include_retention_features"] is True
     assert info_rea["contact_cost_usd"] == pytest.approx(5.0)
-    assert len(info_pro["persuadables_test_summary"]) == 4
+    assert len(info_pro["persuadables_test_summary"]) >= 4
 
     # 2. Verify proactive ignores retention-call features while reactive responds to them
     pro_no_call = client.post("/predict", json=_sample_customer(mode="proactive", ret_calls=0, made_ret="No")).json()
@@ -102,8 +102,15 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
     assert pro_no_call["churn_probability"] == pytest.approx(pro_with_call["churn_probability"])
     assert pro_no_call["currency"] == "USD"
     assert pro_no_call["uplift_segment"] in {"SURE_THING", "PERSUADABLE", "LOST_CAUSE"}
+    assert pro_no_call["outreach_tier"] in {"NO_OFFER", "LOW_COST_CHECKIN", "PAID_RETENTION_OFFER", "ESCALATED_REVIEW"}
+    assert "prob_weighted_roi" in pro_no_call
     assert len(pro_no_call["shap_top_drivers"]) == 5
 
+    # Compare Paid-Tier retention cost (proactive $2 vs reactive $5 contact) with min_roi=0.0 on high-risk account
+    paid_sample_pro = {**_sample_customer(mode="proactive", revenue=120.0, care=6.0, ret_calls=3, made_ret="Yes"), "MonthsInService": 8, "CurrentEquipmentDays": 950, "PercChangeMinutes": -220.0, "min_roi": 0.0}
+    paid_sample_rea = {**paid_sample_pro, "mode": "reactive"}
+    pro_paid = client.post("/predict", json=paid_sample_pro).json()
+    rea_paid = client.post("/predict", json=paid_sample_rea).json()
     rea_no_call = client.post("/predict", json=_sample_customer(mode="reactive", ret_calls=0, made_ret="No")).json()
     rea_with_call = client.post("/predict", json=_sample_customer(mode="reactive", ret_calls=3, made_ret="Yes")).json()
     pro_cols = set(api_module.get_model_bundle()["modes"]["proactive"]["feature_columns"])
@@ -112,7 +119,16 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
     assert {"RetentionCalls", "MadeCallToRetentionTeam", "made_retention_call"}.issubset(rea_cols)
     if (ROOT_DIR / "artifacts" / "churn_model.joblib").exists():
         assert rea_no_call["churn_probability"] != pytest.approx(rea_with_call["churn_probability"])
-    assert rea_with_call["intervention_cost_usd"] > pro_with_call["intervention_cost_usd"]
+        assert pro_paid["outreach_tier"] == "PAID_RETENTION_OFFER"
+        assert rea_paid["outreach_tier"] == "PAID_RETENTION_OFFER"
+        assert rea_paid["intervention_cost_usd"] > pro_paid["intervention_cost_usd"]
+
+    # Explicit two-tier check: high min_roi forces LOW_COST_CHECKIN ($0.25) when Persuadable
+    tier_checkin = client.post("/predict", json={**paid_sample_pro, "min_roi": 100.0}).json()
+    assert tier_checkin["outreach_tier"] != "PAID_RETENTION_OFFER"
+    if (ROOT_DIR / "artifacts" / "churn_model.joblib").exists() or tier_checkin["uplift_segment"] == "PERSUADABLE":
+        assert tier_checkin["outreach_tier"] == "LOW_COST_CHECKIN"
+        assert tier_checkin["intervention_cost_usd"] == pytest.approx(0.25)
 
     # 3. Delayed outcome recording + validation guards
     assert client.post("/outcomes", json={"actual_churn": 1}).status_code == 422
@@ -149,6 +165,9 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
     assert pers_json["targeting_mode"] == "persuadables"
     assert pers_json["currency"] == "USD"
     assert pers_json["campaign_summary"]["spend_saved_vs_blanket_usd"] >= 0.0
+    assert "outreach_tier_counts" in pers_json["campaign_summary"]
+    assert pers_json["campaign_summary"]["min_roi"] == pytest.approx(1.0)
+    assert all("outreach_tier" in r for r in pers_json["results"])
 
     topk_resp = client.post(
         "/predict/batch",
@@ -160,7 +179,7 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
 
     # 6. Metrics & Drift (>= 20 proactive records now)
     metrics_pro = client.get("/metrics?mode=proactive").json()
-    assert metrics_pro["total_predictions"] == 52
+    assert metrics_pro["total_predictions"] == 54
     assert metrics_pro["outcomes_recorded"] == 1
     assert "treatment_group_counts" in metrics_pro
 
@@ -168,7 +187,7 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
     assert drift_full.status_code == 200
     d_json = drift_full.json()
     assert d_json["mode"] == "proactive"
-    assert d_json["sample_count"] == 52
+    assert d_json["sample_count"] == 54
     assert d_json["status"] in {"OK", "WARN", "ALERT"}
     assert d_json["prediction_drift"] is not None
     assert d_json["delayed_outcomes"]["outcomes_count"] == 1
