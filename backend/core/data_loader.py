@@ -187,6 +187,7 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
     active_subs = _get_numeric_col(df, "ActiveSubs")
     unique_subs = _get_numeric_col(df, "UniqueSubs")
     overage_minutes = _get_numeric_col(df, "OverageMinutes")
+    handset_price = _get_numeric_col(df, "HandsetPrice")
 
     # Gross revenue LTV and margin-adjusted LTV in USD
     df["LTV_gross"] = monthly_rev * CUSTOMER_LTV_MONTHS
@@ -221,12 +222,21 @@ def engineer_features(df: pd.DataFrame) -> pd.DataFrame:
         months_in_service.clip(lower=0)
     )
 
+    # EDA-verified continuous domain ratios & scale-normalized trend divergence
+    df["trend_divergence_scaled"] = (perc_change_rev / 40.0) - (perc_change_min / 258.0)
+    df["minutes_per_recurring_dollar"] = _safe_divide(monthly_minutes, total_recurring.clip(lower=0))
+    df["handset_to_rev_ratio"] = _safe_divide(handset_price, monthly_rev.clip(lower=1.0))
+    df["care_per_drop_ratio"] = _safe_divide(care_calls, dropped_blocked.clip(lower=0) + 1.0)
+    df["offpeak_call_share"] = _safe_divide(
+        offpeak_calls.clip(lower=0),
+        peak_calls.clip(lower=0) + offpeak_calls.clip(lower=0),
+    )
+
     if "OverageMinutes" in df.columns:
         overage = pd.to_numeric(df["OverageMinutes"], errors="coerce")
         df["overage_ratio"] = _safe_divide(overage, monthly_minutes)
 
     if "HandsetPrice" in df.columns:
-        handset_price = pd.to_numeric(df["HandsetPrice"], errors="coerce")
         df["has_handset_price"] = handset_price.notna().astype(int)
 
     if "MadeCallToRetentionTeam" in df.columns:
@@ -419,6 +429,11 @@ def prepare_inference_df(
             "active_sub_ratio",
             "overage_to_recurring_ratio",
             "equipment_x_tenure_log",
+            "trend_divergence_scaled",
+            "minutes_per_recurring_dollar",
+            "handset_to_rev_ratio",
+            "care_per_drop_ratio",
+            "offpeak_call_share",
         }:
             aligned[col] = pd.to_numeric(aligned[col], errors="coerce").astype("float64")
         else:

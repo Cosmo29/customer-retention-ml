@@ -6,7 +6,7 @@ Business-optimized telecom churn prediction, **two-tier ROI-gated Persuadables u
 
 ## Key Capabilities
 
-- **Leakage-Free Feature & Encoding Pipeline:** Coerces `"Unknown"` `HandsetPrice` (`56.78%` of rows) to `NaN` with zero pre-split imputation, adds 9 behavioral & non-linear interaction features (`recurring_vs_total_rev`, `inbound_outbound_ratio`, `peak_offpeak_ratio`, `equipment_to_tenure_ratio`, `calls_per_minute`, `revenue_vs_minutes_trend`, `active_sub_ratio`, `overage_to_recurring_ratio`, `equipment_x_tenure_log`), applies in-fold `SimpleImputer(strategy="median", add_indicator=True)`, and combines `ServiceAreaEncoder` (frequency + missing flag + Top-20 OHE) with leak-free in-fold `sklearn.preprocessing.TargetEncoder` (`ServiceArea_target_enc`) across `747` service areas.
+- **Leakage-Free Feature & Encoding Pipeline:** Coerces `"Unknown"` `HandsetPrice` (`56.78%` of rows) to `NaN` with zero pre-split imputation, adds 14 behavioral, trend, & domain ratio features (`recurring_vs_total_rev`, `inbound_outbound_ratio`, `peak_offpeak_ratio`, `equipment_to_tenure_ratio`, `calls_per_minute`, `revenue_vs_minutes_trend`, `active_sub_ratio`, `overage_to_recurring_ratio`, `equipment_x_tenure_log`, `trend_divergence_scaled`, `minutes_per_recurring_dollar`, `handset_to_rev_ratio`, `care_per_drop_ratio`, `offpeak_call_share`), applies in-fold `SimpleImputer(strategy="median", add_indicator=True)`, and combines `ServiceAreaEncoder` (frequency + missing flag + Top-20 OHE) with leak-free in-fold `sklearn.preprocessing.TargetEncoder` (`ServiceArea_target_enc`) across `747` service areas.
 - **Multi-Family Optuna Tuning, Learned Blend Weights & Calibration:** Tunes `XGBoost` (`20` trials), `LightGBM` (`15` trials), and `CatBoost` (`10` trials) in 5-fold CV optimizing `0.5 * ROC-AUC + 0.5 * PR-AUC`, learns non-negative simplex weights `(XGB, LGB, CAT)` via `learn_blend_weights`, selects `BlendedGBDT` only when it strictly outperforms all individual models on CV, and applies 5-fold Platt (`sigmoid`) calibration.
 - **Fast Single-Fold Cached SHAP:** Uses `TreeExplainer` with in-memory caching and `fast_single_fold=True` (fold-0 `XGBoost + LightGBM + CatBoost` explainers warmed on FastAPI and Streamlit startup) for fast warm single-customer Top-5 SHAP drivers.
 - **Dual Operational Modes (`proactive` vs. `reactive`):**
@@ -30,38 +30,38 @@ Shared split across both modes: `40,837` train (`28.82%` churn) / `10,210` held-
 
 | Mode | Model Family & Learned Weights (`XGB/LGB/CAT`) | Features (`Raw -> Proc`) | Calibration | 5-Fold CV ROC-AUC | Test ROC-AUC | Test PR-AUC | Test Brier |
 |---|---|---|---:|---:|---:|---:|---:|
-| **Proactive Outbound** | `BlendedGBDT (0.53 / 0.18 / 0.29)` | `69 -> 150` | `sigmoid` | `0.6852` | **0.6835** | **0.4624** | **0.1871** |
-| **Reactive Save Desk** | `BlendedGBDT (0.41 / 0.23 / 0.36)` | `73 -> 155` | `sigmoid` | `0.6875` | **0.6860** | **0.4667** | **0.1865** |
+| **Proactive Outbound** | `BlendedGBDT (0.47 / 0.31 / 0.22)` | `74 -> 158` | `sigmoid` | `0.6851` | **0.6834** | **0.4609** | **0.1872** |
+| **Reactive Save Desk** | `BlendedGBDT (0.41 / 0.31 / 0.28)` | `78 -> 163` | `sigmoid` | `0.6871` | **0.6851** | **0.4636** | **0.1868** |
 
 ### Targeting Strategy Comparison (USD)
 
 | Mode | Strategy | Customers Targeted | Recall | Precision | Lift | Spend ($) | Expected Net Profit ($) | ROI |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| Proactive | **Top-10% Risk Ranking** | `1,021` (`10.0%`) | `19.31%` | **`55.63%`** | `1.93x` | `$15,241` | **`$28,315`** | **`1.86x`** |
-| Proactive | **Paid Tier (`0.40–0.75, ROI >= 1.0x`)** | `2,008` (`19.7%`) | `33.72%` | **`49.40%`** | `1.71x` | `$30,533` | **`$51,164`** | **`1.68x`** |
-| Proactive | **Two-Tier Combined (`Paid + $0.25 Check-In`)** | `4,583` (`2,008` paid + `2,575` check-in) | `63.49%` | `40.76%` | `1.41x` | `$31,177` | **`$64,139`** | **`2.06x`** |
-| Proactive | Persuadables (`+EV in 0.30–0.75`) | `4,548` (`44.5%`) | `62.98%` | `40.74%` | `1.41x` | `$69,351` | `$80,438` | `1.16x` |
-| Proactive | Top-30% Risk Ranking | `3,063` (`30.0%`) | `47.21%` | `45.35%` | `1.57x` | `$46,080` | `$64,262` | `1.39x` |
+| Proactive | **Top-10% Risk Ranking** | `1,021` (`10.0%`) | `19.07%` | **`54.95%`** | `1.91x` | `$15,676` | **`$28,966`** | **`1.85x`** |
+| Proactive | **Paid Tier (`0.40–0.75, ROI >= 1.0x`)** | `2,028` (`19.9%`) | `33.79%` | **`49.01%`** | `1.70x` | `$30,601` | **`$50,830`** | **`1.66x`** |
+| Proactive | **Two-Tier Combined (`Paid + $0.25 Check-In`)** | `4,592` (`2,028` paid + `2,564` check-in) | `63.60%` | `40.74%` | `1.41x` | `$31,242` | **`$63,879`** | **`2.04x`** |
+| Proactive | Persuadables (`+EV in 0.30–0.75`) | `4,558` (`44.6%`) | `63.12%` | `40.74%` | `1.41x` | `$69,148` | `$80,731` | `1.17x` |
+| Proactive | Top-30% Risk Ranking | `3,063` (`30.0%`) | `47.04%` | `45.18%` | `1.57x` | `$46,034` | `$64,723` | `1.41x` |
 | Proactive | Blanket Treat-All (`100%`) | `10,210` (`100%`) | `100.00%` | `28.81%` | `1.00x` | `$166,566` | `$83,443` | `0.50x` |
-| Reactive | **Top-10% Risk Ranking** | `1,021` (`10.0%`) | `19.37%` | **`55.83%`** | `1.94x` | `$18,262` | **`$43,722`** | **`2.39x`** |
-| Reactive | **Paid Tier (`0.40–0.75, ROI >= 1.0x`)** | `2,051` (`20.1%`) | `34.16%` | **`49.00%`** | `1.70x` | `$39,467` | **`$83,195`** | **`2.11x`** |
-| Reactive | **Two-Tier Combined (`Paid + $0.25 Check-In`)** | `4,570` (`2,051` paid + `2,519` check-in) | `63.60%` | `40.94%` | `1.42x` | `$40,097` | **`$94,862`** | **`2.37x`** |
-| Reactive | Persuadables (`+EV in 0.30–0.75`) | `4,506` (`44.1%`) | `62.64%` | `40.90%` | `1.42x` | `$82,252` | `$126,292` | `1.54x` |
-| Reactive | Top-30% Risk Ranking | `3,063` (`30.0%`) | `47.48%` | `45.61%` | `1.58x` | `$55,588` | `$101,841` | `1.83x` |
+| Reactive | **Top-10% Risk Ranking** | `1,021` (`10.0%`) | `19.20%` | **`55.34%`** | `1.92x` | `$18,563` | **`$43,398`** | **`2.34x`** |
+| Reactive | **Paid Tier (`0.40–0.75, ROI >= 1.0x`)** | `2,061` (`20.2%`) | `34.26%` | **`48.91%`** | `1.70x` | `$39,321` | **`$82,696`** | **`2.10x`** |
+| Reactive | **Two-Tier Combined (`Paid + $0.25 Check-In`)** | `4,559` (`2,061` paid + `2,498` check-in) | `63.90%` | `41.24%` | `1.43x` | `$39,945` | **`$94,792`** | **`2.37x`** |
+| Reactive | Persuadables (`+EV in 0.30–0.75`) | `4,497` (`44.0%`) | `62.85%` | `41.12%` | `1.43x` | `$81,969` | **`$128,827`** | `1.57x` |
+| Reactive | Top-30% Risk Ranking | `3,063` (`30.0%`) | `47.59%` | `45.71%` | `1.59x` | `$55,382` | `$103,133` | `1.86x` |
 | Reactive | Blanket Treat-All (`100%`) | `10,210` (`100%`) | `100.00%` | `28.81%` | `1.00x` | `$197,196` | `$152,816` | `0.77x` |
 
 ### Top Global SHAP Churn Drivers (Proactive)
 
-1. `CurrentEquipmentDays` (`0.1606`)
-2. `MonthsInService` (`0.1574`)
-3. `revenue_vs_minutes_trend` (`0.0910`)
-4. `equipment_to_tenure_ratio` (`0.0793`)
-5. `MonthlyMinutes` (`0.0747`)
-6. `drop_block_rate` (`0.0709`)
-7. `equipment_age_years` (`0.0677`)
-8. `CreditRating_5-Low` (`0.0650`)
-9. `PercChangeMinutes` (`0.0616`)
-10. `AgeHH1` (`0.0569`)
+1. `CurrentEquipmentDays` (`0.1768`)
+2. `MonthsInService` (`0.1542`)
+3. `equipment_to_tenure_ratio` (`0.0758`)
+4. `drop_block_rate` (`0.0666`)
+5. `CreditRating_5-Low` (`0.0623`)
+6. `equipment_age_years` (`0.0592`)
+7. `AgeHH1` (`0.0574`)
+8. `PercChangeMinutes` (`0.0571`)
+9. `TotalRecurringCharge` (`0.0568`)
+10. `recurring_vs_total_rev` (`0.0559`)
 
 ---
 
@@ -93,7 +93,7 @@ customer-retention-ml/
 │   └── retrain_if_drifted.py      # Drift-triggered champion/challenger retrain & atomic promotion gate
 ├── tests/                         # Unit & integration tests (data, metrics, pipeline, train, monitoring, API, gate)
 ├── artifacts/                     # churn_model.joblib, training_metadata.json, predictions.db
-└── docs/figures/                  # feature_importance, threshold_and_profit_curve, calibration_curve, proactive_vs_reactive
+└── docs/figures/                  # Model curves + Univariate/Bivariate/Multivariate EDA charts
 ```
 
 ---

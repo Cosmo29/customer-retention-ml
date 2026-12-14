@@ -107,7 +107,15 @@ def test_api_dual_mode_predict_batch_persuadables_outcomes_and_drift(
     assert len(pro_no_call["shap_top_drivers"]) == 5
 
     # Compare Paid-Tier retention cost (proactive $2 vs reactive $5 contact) with min_roi=0.0 on high-risk account
-    paid_sample_pro = {**_sample_customer(mode="proactive", revenue=120.0, care=6.0, ret_calls=3, made_ret="Yes"), "MonthsInService": 8, "CurrentEquipmentDays": 950, "PercChangeMinutes": -220.0, "min_roi": 0.0}
+    paid_sample_pro = {
+        **_sample_customer(mode="proactive", revenue=120.0, care=0.0, ret_calls=3, made_ret="Yes"),
+        "MonthsInService": 11,
+        "MonthlyMinutes": 180.0,
+        "CurrentEquipmentDays": 750,
+        "PercChangeMinutes": -300.0,
+        "DroppedCalls": 10.0,
+        "min_roi": 0.0,
+    }
     paid_sample_rea = {**paid_sample_pro, "mode": "reactive"}
     pro_paid = client.post("/predict", json=paid_sample_pro).json()
     rea_paid = client.post("/predict", json=paid_sample_rea).json()

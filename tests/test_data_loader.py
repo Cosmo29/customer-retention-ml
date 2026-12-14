@@ -175,6 +175,20 @@ def test_engineer_features_segments_and_edge_cases():
     assert featured.loc[1, "equipment_x_tenure_log"] == pytest.approx(np.log1p(365.25) * np.log1p(12.0))
     assert pd.isna(featured.loc[4, "equipment_x_tenure_log"])
 
+    # EDA-verified continuous domain ratios & scale-normalized trend divergence
+    assert featured.loc[2, "trend_divergence_scaled"] == pytest.approx((10.0 / 40.0) - (-20.0 / 258.0))
+    assert pd.isna(featured.loc[4, "trend_divergence_scaled"])
+    assert featured.loc[0, "minutes_per_recurring_dollar"] == pytest.approx(0.0)
+    assert featured.loc[1, "minutes_per_recurring_dollar"] == pytest.approx(200.0 / 45.0)
+    assert pd.isna(featured.loc[4, "minutes_per_recurring_dollar"])
+    assert pd.isna(featured.loc[0, "handset_to_rev_ratio"])  # "Unknown" HandsetPrice -> NaN
+    assert featured.loc[1, "handset_to_rev_ratio"] == pytest.approx(30.0 / 50.0)
+    assert featured.loc[1, "care_per_drop_ratio"] == pytest.approx(0.0 / 3.0)
+    assert featured.loc[2, "care_per_drop_ratio"] == pytest.approx(4.0 / 5.0)
+    assert pd.isna(featured.loc[4, "care_per_drop_ratio"])
+    assert featured.loc[1, "offpeak_call_share"] == pytest.approx(9.0 / 29.0)
+    assert pd.isna(featured.loc[4, "offpeak_call_share"])
+
 
 def test_prepare_inference_df_handles_new_behavioral_features_when_sparse():
     feature_cols = [
@@ -188,6 +202,11 @@ def test_prepare_inference_df_handles_new_behavioral_features_when_sparse():
         "active_sub_ratio",
         "overage_to_recurring_ratio",
         "equipment_x_tenure_log",
+        "trend_divergence_scaled",
+        "minutes_per_recurring_dollar",
+        "handset_to_rev_ratio",
+        "care_per_drop_ratio",
+        "offpeak_call_share",
         "ServiceArea",
     ]
     sparse_record = [{"MonthlyRevenue": 60.0, "TotalRecurringCharge": 45.0, "MonthsInService": 12, "CurrentEquipmentDays": 360}]
@@ -202,6 +221,11 @@ def test_prepare_inference_df_handles_new_behavioral_features_when_sparse():
         "revenue_vs_minutes_trend",
         "active_sub_ratio",
         "overage_to_recurring_ratio",
+        "trend_divergence_scaled",
+        "minutes_per_recurring_dollar",
+        "handset_to_rev_ratio",
+        "care_per_drop_ratio",
+        "offpeak_call_share",
     ):
         assert aligned[col].dtype == np.float64
         assert pd.isna(aligned.loc[0, col])

@@ -119,6 +119,11 @@ FRIENDLY_FEATURE_NAMES: dict[str, str] = {
     "active_sub_ratio": "Active Line Share",
     "overage_to_recurring_ratio": "Overage vs Base Plan",
     "equipment_x_tenure_log": "Phone Age x Tenure Interaction",
+    "trend_divergence_scaled": "Scaled Bill vs Usage Divergence",
+    "minutes_per_recurring_dollar": "Minutes per $1 Base Plan",
+    "handset_to_rev_ratio": "Phone Price / Monthly Bill Ratio",
+    "care_per_drop_ratio": "Support Calls per Failed Call",
+    "offpeak_call_share": "Off-Peak Share of Calls",
     "ServiceArea_target_enc": "Service Area Historical Risk",
 }
 
